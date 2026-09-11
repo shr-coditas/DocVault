@@ -7,8 +7,9 @@ streaming file storage, and per-document sharing.
 
 ## Status
 
-Early development. The document-management core is in place; retrieval and
-AI features are next. `AGENTS.md` holds the working plan and current state.
+The document-management core, ingestion/retrieval, and cited RAG chat are all in
+place, with a Streamlit UI on top. `AGENTS.md` holds the working plan and
+current state.
 
 ## Roadmap
 
@@ -19,9 +20,9 @@ AI features are next. `AGENTS.md` holds the working plan and current state.
 - [x] Document rename/move, trash & restore, permanent delete
 - [x] Live workspace activity feed (WebSocket)
 - [x] Sharing: per-document permissions and visibility levels
-- [ ] Document ingestion: text extraction and chunking
-- [ ] Search: semantic, full-text, and hybrid retrieval - filtered by document permissions
-- [ ] Chat over your documents, with citations
+- [x] Document ingestion: text extraction and chunking
+- [x] Search: semantic, full-text, and hybrid retrieval - filtered by document permissions
+- [x] Chat over your documents, with citations (persistent conversations + Streamlit UI)
 - [ ] Hardening: rate limiting, pagination, seed data, API docs polish
 
 ## Quickstart
@@ -34,8 +35,17 @@ Requires Docker and [uv](https://docs.astral.sh/uv/).
 docker compose up -d --build
 ```
 
-API at http://localhost:8080 (docs at `/docs`), MinIO console at http://localhost:9001.
-Migrations run automatically on startup.
+API at http://localhost:8080 (docs at `/docs`), Streamlit chat UI at
+http://localhost:8501, MinIO console at http://localhost:9001. Migrations run
+automatically on startup.
+
+Uploaded documents are indexed on demand, not automatically:
+
+```bash
+docker compose --profile indexer run --rm indexer
+# retry documents whose previous indexing attempt failed:
+docker compose --profile indexer run --rm indexer python -m app.scripts.index_documents --retry-failed
+```
 
 **Dev loop (DB + MinIO in Docker, API on the host with hot reload):**
 
@@ -62,8 +72,8 @@ uv run pytest -m "not integration"  # unit tests only, no Docker
 
 ## Stack
 
-FastAPI · Pydantic v2 · SQLAlchemy 2 (async) · PostgreSQL 17 · Alembic · structlog ·
-uv · Ruff · mypy · pytest
+FastAPI · Pydantic v2 · SQLAlchemy 2 (async) · PostgreSQL 17 + pgvector · Alembic ·
+LangGraph · FastEmbed · Streamlit · structlog · uv · Ruff · mypy · pytest
 
 ## Project layout
 
@@ -91,6 +101,8 @@ backend/
         dto/                     # Pydantic request/response models
     services/        # business logic and workflows; own the transaction
     repository/      # all database access
-    scripts/         # seed utilities
+    ai/agent/        # the query-routing graph (guard/classify/rephrase/supervisor/respond)
+    scripts/         # indexing, single-turn agent runner, retrieval evaluation
   tests/
+streamlit_ui/        # chat UI: workspace/team management, document upload, cited chat
 ```
