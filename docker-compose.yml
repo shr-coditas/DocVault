@@ -10,6 +10,8 @@ services:
     volumes:
       - ./backend:/app
       - /app/.venv          # keep the image's venv; the bind mount above would otherwise hide it
+    env_file:
+      - ./backend/.env
     environment:
       DATABASE_URL: postgresql+asyncpg://docvault:docvault@db:5432/docvault
       S3_ENDPOINT_URL: http://minio:9000
@@ -20,6 +22,9 @@ services:
       EMBEDDING_THREADS: "1"
       EMBEDDING_QUERY_PREFIX: "Represent this sentence for searching relevant passages: "
       ANSWER_MAX_SOURCES: "8"
+      # api runs in its own container; the langfuse server (separate compose
+      # project) is only reachable via the host, not container-local localhost
+      LANGFUSE_HOST: http://host.docker.internal:3000
     depends_on:
       db:
         condition: service_healthy

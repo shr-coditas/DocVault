@@ -1,5 +1,6 @@
 """Build the scope model and run one query turn."""
 
+import os
 from typing import Any
 
 from langchain_core.runnables import Runnable
@@ -29,12 +30,33 @@ def create_decision_model(settings: Settings) -> Runnable[Any, Any]:
     return model.with_structured_output(ScopeDecision)
 
 
+def _langfuse_callbacks() -> list[Any]:
+    """Trace the LangGraph query agent in Langfuse, alongside LangSmith.
+
+    Opt-in via LANGFUSE_PUBLIC_KEY (and LANGFUSE_SECRET_KEY / LANGFUSE_HOST,
+    read directly by the langfuse SDK) rather than through Settings - same
+    pattern as the existing LANGSMITH_TRACING setup. See backend/.env.example.
+    """
+    if not os.getenv("LANGFUSE_PUBLIC_KEY"):
+        return []
+    from langfuse.langchain import CallbackHandler
+
+    return [CallbackHandler()]
+
+
 async def run_workflow(
     user_question: str,
     execution: QueryExecutionContext,
     context: Context,
 ) -> QueryOutcome:
     """Run one bounded query turn and return the completed outcome."""
+    config={
+    "recursion_limit": context.settings.agent_max_steps,
+    "tags": ["docvault_query"],
+    "metadata": {"workspace_id": str(context.workspace_id)},
+    "run_name": f"docvault_query_{context.workspace_id}_{user_question[:20]}",
+    "callbacks": _langfuse_callbacks(),
+    }
     state = await get_graph().ainvoke(
         {
             "question": user_question,
@@ -43,7 +65,7 @@ async def run_workflow(
             "summaries_complete": execution.summaries_complete,
         },
         context=context,
-        config={"recursion_limit": context.settings.agent_max_steps},
+        config=config,
     )
     outcome: QueryOutcome = state["outcome"]
     return outcome
