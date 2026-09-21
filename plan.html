@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Plan: Git hygiene + LangGraph persistence concepts in DocVault</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #1a1a1a;
+    --muted: #555;
+    --border: #ddd;
+    --code-bg: #f2f2f2;
+    --accent: #0b5fff;
+    --callout-bg: #f7f7f9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --fg: #e8e8e8;
+      --muted: #a0a0a0;
+      --border: #333;
+      --code-bg: #1f2226;
+      --accent: #6ea8fe;
+      --callout-bg: #1b1d21;
+    }
+  }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    line-height: 1.6;
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 2.5rem 1.5rem 4rem;
+  }
+  h1 {
+    font-size: 1.7rem;
+    border-bottom: 2px solid var(--border);
+    padding-bottom: 0.5rem;
+  }
+  h2 {
+    font-size: 1.3rem;
+    margin-top: 2.2rem;
+    color: var(--accent);
+  }
+  h3 {
+    font-size: 1.08rem;
+    margin-top: 1.6rem;
+  }
+  code {
+    background: var(--code-bg);
+    padding: 0.15em 0.4em;
+    border-radius: 4px;
+    font-size: 0.92em;
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+  }
+  ul, ol {
+    padding-left: 1.4rem;
+  }
+  li {
+    margin: 0.35rem 0;
+  }
+  hr {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 2rem 0;
+  }
+  .callout {
+    background: var(--callout-bg);
+    border-left: 4px solid var(--accent);
+    padding: 0.9rem 1.1rem;
+    border-radius: 6px;
+    margin: 1rem 0;
+  }
+  .commit {
+    display: inline-block;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    padding: 0.2em 0.5em;
+    border-radius: 4px;
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 0.9em;
+  }
+  .muted { color: var(--muted); }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 1rem 0;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 0.5rem 0.7rem;
+    text-align: left;
+    font-size: 0.92rem;
+  }
+  th {
+    background: var(--code-bg);
+  }
+</style>
+</head>
+<body>
+
+<h1>Plan: Git hygiene + LangGraph persistence concepts in DocVault</h1>
+
+<h2>Context</h2>
+<p>Two things are being done together:</p>
+<ol>
+  <li><strong>Git hygiene.</strong> The working tree currently carries the LangSmith/Langfuse tracing work from the last session, plus two pieces of noise: a whitespace-only stray edit and an accidentally-created junk directory. Before starting new work, main should be clean and the tracing work committed in reviewable batches.</li>
+  <li><strong>LangGraph persistence concepts.</strong> A prior investigation established that DocVault's query graph (<code>app/ai/agent/graph_manager.py</code>) is compiled with <strong>no checkpointer at all</strong> (<code>builder.compile(name="docvault_query")</code>) &mdash; every turn is a single stateless <code>ainvoke()</code>, and cross-turn memory is reimplemented by hand via Postgres <code>ConversationMessage</code> rows fed back in as <code>history</code>. The goal is to actually exercise LangGraph's four checkpointer-backed persistence benefits &mdash; short-term memory, fault tolerance, human-in-the-loop, time travel &mdash; inside DocVault, not just in the abstract.</li>
+</ol>
+
+<p>Three research passes (DB/infra, graph internals, API/conversation flow) surfaced the concrete constraints this plan is built around:</p>
+<ul>
+  <li>The app's DB stack is SQLAlchemy + <strong>asyncpg</strong> (<code>postgresql+asyncpg://...</code>, <code>app/db/session.py</code>). LangGraph's <code>AsyncPostgresSaver</code> requires <strong>psycopg3</strong>, a different driver &mdash; this needs its own connection pool, confirmed as the desired approach (reusing the real <code>db</code> service rather than SQLite or in-memory).</li>
+  <li><code>conversation_id</code> is known in <code>ConversationService.submit_message</code> but is currently dropped before it reaches <code>QueryService.handle</code>/<code>run_workflow</code> &mdash; it must be threaded through to become the checkpointer's <code>thread_id</code>.</li>
+  <li>A real, wired-in human-in-the-loop pause would need a DB migration (new <code>MessageStatus</code>, a relaxed <code>lifecycle</code> CHECK constraint that currently forbids null-content/non-terminal assistant rows), a new resume endpoint, and a concurrency guard (the conversation row lock is only held transiently today). <strong>Demonstration-only</strong> was chosen for HIL this pass &mdash; no schema/API changes &mdash; so this plan does not touch <code>app/models/conversation.py</code>, migrations, or the conversation controller/router at all.</li>
+  <li>No job queue exists anywhere in the backend; everything is synchronous request/response. This is why HIL is scoped to a standalone script/test rather than the live chat endpoint.</li>
+</ul>
+
+<div class="callout">Everything here is additive to the existing graph/query pipeline. Nothing in <code>app/services/conversation_service.py</code>, <code>app/models/conversation.py</code>, or the conversation API routes is modified.</div>
+
+<hr>
+
+<h2>Part A &mdash; Git hygiene (do first, before any new code)</h2>
+
+<h3>Discard (not committed)</h3>
+<ul>
+  <li><code>backend/app/services/answer_service.py</code> &mdash; the only change there is one stray blank line after <code>self.settings = settings or get_settings()</code>, unrelated to tracing. Revert with <code>git checkout -- backend/app/services/answer_service.py</code>.</li>
+  <li><code>backend/C:/</code> (untracked) &mdash; junk directory created by a <code>FASTEMBED_CACHE_DIR</code> Windows-path bug (documented as a known footgun in <code>backend/.env.example</code>'s comment on that var). Delete it entirely; it is not part of anything intentional.</li>
+</ul>
+
+<h3>Commit batches</h3>
+<p class="muted">In order, using <code>git add -p</code> / targeted <code>git add &lt;path&gt;</code> since two files (<code>backend/pyproject.toml</code>, <code>backend/.env.example</code>) each carry two independent additions.</p>
+
+<ol>
+  <li>
+    <span class="commit">feat(observability): trace the LangGraph query agent nodes in LangSmith</span>
+    <br><span class="muted">Files: <code>backend/app/main.py</code> (adds <code>load_dotenv()</code>), <code>backend/app/ai/agent/agent_manager.py</code> (<code>@traceable</code> on each node), <code>backend/pyproject.toml</code> (the <code>python-dotenv</code> line only), <code>backend/.env.example</code> (the LangSmith block only).</span>
+  </li>
+  <li>
+    <span class="commit">feat(observability): add optional self-hosted Langfuse tracing</span>
+    <br><span class="muted">Files: <code>backend/app/ai/agent/workflow_manager.py</code> (<code>_langfuse_callbacks</code>, richer <code>config</code>), <code>backend/pyproject.toml</code> (the <code>langfuse</code> line), <code>backend/uv.lock</code>, <code>docker-compose.yml</code> (<code>env_file</code> + <code>LANGFUSE_HOST</code>), <code>backend/.env.example</code> (the Langfuse block).</span>
+  </li>
+</ol>
+
+<p class="muted">Verify after: <code>git status</code> shows a clean tree, <code>git log --oneline -3</code> shows the two new commits on top of <code>4ab87be</code>.</p>
+
+<hr>
+
+<h2>Part B &mdash; LangGraph persistence, phase by phase</h2>
+<p>All four phases depend on <strong>Phase 1</strong> (the checkpointer). Phases 2 and 3 are independent of each other. Phase 4 reuses Phase 1's checkpointer but touches no production code path.</p>
+
+<h3>Phase 1 &mdash; Short-term memory (the checkpointer itself)</h3>
+<p><strong>New dependency:</strong> <code>langgraph-checkpoint-postgres</code> and <code>psycopg[binary,pool]</code> added to <code>backend/pyproject.toml</code>; run <code>uv lock</code> to resolve against the already-pinned <code>langgraph&gt;=1.2.10,&lt;2</code>.</p>
+
+<p><strong>New file <code>app/ai/agent/checkpointer.py</code>:</strong></p>
+<ul>
+  <li>Derives a plain psycopg DSN from <code>settings.database_url</code> (swap <code>postgresql+asyncpg://</code> &rarr; <code>postgresql://</code> &mdash; psycopg doesn't understand the SQLAlchemy dialect prefix).</li>
+  <li>Opens an <code>AsyncConnectionPool</code> (psycopg_pool) and wraps it in <code>AsyncPostgresSaver</code>.</li>
+  <li><code>async def setup_checkpointer(saver)</code> calling <code>await saver.setup()</code> &mdash; idempotent (<code>CREATE TABLE IF NOT EXISTS</code>), safe to call on every startup, same spirit as <code>alembic upgrade head</code> running in the container's start command but deliberately kept separate from Alembic since these tables aren't part of <code>Base.metadata</code>.</li>
+</ul>
+
+<p><strong><code>app/main.py</code> lifespan</strong> (currently just <code>yield</code> + <code>dispose_engine()</code>): open the psycopg pool and call <code>setup_checkpointer()</code> on startup, store the saver on <code>app.state.checkpointer</code>, close the pool on shutdown.</p>
+
+<p><strong><code>app/ai/agent/graph_manager.py</code>:</strong> <code>build_graph()</code> takes an optional <code>checkpointer</code> and passes it to <code>.compile(checkpointer=checkpointer)</code>. Replace the parameterless <code>@lru_cache</code> <code>get_graph()</code> with a version keyed on the checkpointer instance (still a process-wide singleton in practice, since the checkpointer itself is created once in lifespan).</p>
+
+<p><strong>Threading <code>thread_id</code>:</strong> add a <code>conversation_id</code> parameter through the existing call chain &mdash; <code>ConversationService.submit_message</code> (already has it) &rarr; <code>QueryService.handle(..., conversation_id=conversation_id)</code> &rarr; <code>workflow_manager.run_workflow(..., thread_id=str(conversation_id))</code> &mdash; set as <code>config["configurable"] = {"thread_id": thread_id}</code> in <code>run_workflow</code>. This stays a plain parameter, not a new field on <code>Context</code>/<code>QueryExecutionContext</code>/<code>State</code>, since it's only consumed by the checkpointer config.</p>
+
+<p><strong>Test</strong> <code>tests/test_graph_checkpointing.py</code>: reuse the existing <code>testcontainers.postgres</code> fixture (<code>tests/conftest.py</code>) to open a psycopg pool against the same test Postgres container, run two sequential <code>ainvoke()</code> calls with the same <code>thread_id</code>, and assert <code>graph.aget_state(config)</code> shows the second checkpoint's parent chained to the first &mdash; i.e., the graph is recovering state itself, not because DocVault re-fed <code>history</code>.</p>
+
+<p><strong>Commit:</strong> <span class="commit">feat(agent): add Postgres-backed checkpointer for short-term graph memory</span></p>
+
+<h3>Phase 2 &mdash; Fault tolerance</h3>
+<p>Builds directly on Phase 1: checkpoints are written after every completed node, so re-invoking with the same <code>thread_id</code> resumes past whatever already succeeded instead of restarting the turn.</p>
+<ul>
+  <li>Add a narrow, bounded retry around the <code>ainvoke()</code> call in <code>run_workflow</code> &mdash; one retry, scoped only to exceptions that indicate an infra hiccup (e.g. a cancelled task, a checkpoint write failure), explicitly <strong>not</strong> business-outcome failures like <code>LLMUnavailableError</code> (which, per <code>answer_service.py</code>'s existing philosophy, must stay a returned value, not something retried/hidden).</li>
+  <li>Test <code>tests/test_graph_fault_tolerance.py</code>: a node monkey-patched to raise on its first call and succeed on the second; invoke, catch, re-invoke with the same <code>thread_id</code>; assert (via a call counter) that nodes <em>before</em> the failing one are not re-executed on the second call &mdash; proving the resume actually reads from the checkpoint rather than re-running from <code>START</code>.</li>
+</ul>
+<p><strong>Commit:</strong> <span class="commit">feat(agent): resume interrupted graph runs from their last checkpoint</span></p>
+
+<h3>Phase 3 &mdash; Time travel</h3>
+<p class="muted">Read-only and additive &mdash; lowest risk of the four.</p>
+<ul>
+  <li>New script <code>app/scripts/inspect_graph_history.py</code> (same <code>argparse</code> + <code>asyncio.run</code> shape as <code>app/scripts/run_agent.py</code>): given a <code>--thread-id</code> (a conversation id), connects via the Phase 1 checkpointer and prints every checkpoint from <code>graph.aget_state_history(config)</code> &mdash; node name, timestamp, next node.</li>
+  <li>A small <code>replay_from_checkpoint(thread_id, checkpoint_id, ...)</code> helper demonstrating a fork: re-invoking <code>graph.ainvoke(..., config={"configurable": {"thread_id": ..., "checkpoint_id": ...}})</code> from a historical point rather than the latest one.</li>
+  <li>Test <code>tests/test_graph_time_travel.py</code>: run a multi-node turn, fetch history, assert checkpoints are ordered and correspond to the expected node sequence; fork from an earlier one and assert the replay diverges after that point while sharing identical earlier checkpoints.</li>
+</ul>
+<p><strong>Commit:</strong> <span class="commit">feat(agent): expose LangGraph checkpoint history for time-travel inspection</span></p>
+
+<h3>Phase 4 &mdash; Human-in-the-loop (demonstration only)</h3>
+<p>No changes to <code>app/models/conversation.py</code>, no migration, no new endpoint, no touch to <code>ConversationService</code>/the conversation router. This is a standalone demonstration of <code>interrupt()</code> / <code>Command(resume=...)</code>, reusing real DocVault logic (<code>ContextualQueryResolver</code>) and the real Phase 1 checkpointer, but on its own small graph &mdash; so the production chat endpoint is completely unaffected.</p>
+<ul>
+  <li>New file <code>app/scripts/demo_human_in_the_loop.py</code>: builds a tiny 2-node graph (<code>resolve_reference</code> using the real <code>ContextualQueryResolver</code> from <code>app/services/contextual_query_service.py</code>, then <code>respond</code>), using the same Postgres checkpointer from Phase 1. When <code>resolution.needs_clarification</code> is true, the <code>resolve_reference</code> node calls <code>interrupt({"question": state["question"], "reason": resolution.reason_code})</code> instead of DocVault's current behavior of immediately auto-responding with the fixed <code>CLARIFICATION_MESSAGE</code>. The script shows resuming with <code>graph.ainvoke(Command(resume="&lt;the user's clarifying answer&gt;"), config)</code>.</li>
+  <li>Test <code>tests/test_graph_human_in_the_loop.py</code>: invoke this demo graph with an ambiguous follow-up (reusing fakes from <code>tests/fakes.py</code> where they fit), assert the first <code>ainvoke()</code> result surfaces <code>__interrupt__</code>, then resume with <code>Command(resume=...)</code> and assert the final state reflects the resumed answer.</li>
+</ul>
+<div class="callout"><strong>Explicitly out of scope, noted for later:</strong> wiring this into the real chat API would need a new <code>MessageStatus</code> (e.g. <code>AWAITING_INPUT</code>), a relaxed <code>lifecycle</code> CHECK constraint (currently hard-requires <code>status in ('complete','failed')</code> and non-null content for assistant rows), a <code>POST .../messages/{id}/resume</code> endpoint, and a concurrency guard since the conversation row lock (<code>get_owned_for_update</code>) is only held transiently at final-write time today. Not done in this pass.</div>
+<p><strong>Commit:</strong> <span class="commit">feat(agent): demonstrate interrupt()/Command(resume=) human-in-the-loop pausing</span></p>
+
+<hr>
+
+<h2>Verification</h2>
+<ul>
+  <li><code>uv run pytest tests/test_graph_checkpointing.py tests/test_graph_fault_tolerance.py tests/test_graph_time_travel.py tests/test_graph_human_in_the_loop.py -v</code> &mdash; all four run against the real testcontainers Postgres fixture already used elsewhere in <code>tests/conftest.py</code>.</li>
+  <li><code>docker compose up -d db api</code> then check <code>docker compose logs api</code> for the checkpointer <code>.setup()</code> running cleanly on startup (no errors from the new psycopg pool).</li>
+  <li>Send two messages in the same conversation via the Streamlit UI, then run <code>uv run python -m app.scripts.inspect_graph_history --thread-id &lt;conversation_id&gt;</code> and confirm multiple checkpoints appear, one per completed node per turn.</li>
+  <li>Fault tolerance and HIL are best verified via their automated tests (Phase 2/4) rather than live manual reproduction, since both require deterministically injecting a mid-graph failure or an interrupt &mdash; noted in each phase above.</li>
+</ul>
+
+</body>
+</html>
