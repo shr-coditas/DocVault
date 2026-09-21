@@ -80,13 +80,14 @@ async def run_workflow(
     checkpointer is attached, but a call with no conversation has nothing to
     remember across, so a throwaway id is the correct scope.
     """
+    resolved_thread_id = thread_id or str(uuid.uuid4())
     config={
     "recursion_limit": context.settings.agent_max_steps,
     "tags": ["docvault_query"],
     "metadata": {"workspace_id": str(context.workspace_id)},
     "run_name": f"docvault_query_{context.workspace_id}_{user_question[:20]}",
     "callbacks": _langfuse_callbacks(),
-    "configurable": {"thread_id": thread_id or str(uuid.uuid4())},
+    "configurable": {"thread_id": resolved_thread_id},
     }
     inputs = {
         "question": user_question,
@@ -106,7 +107,7 @@ async def run_workflow(
         # correct retry is a full re-run with the original inputs.
         logger.warning(
             "graph_run_resumed_after_transient_failure",
-            thread_id=config["configurable"]["thread_id"],
+            thread_id=resolved_thread_id,
             failure_type=type(exc).__name__,
         )
         retry_input = None if get_checkpointer() is not None else inputs

@@ -6,11 +6,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NotRequired, TypedDict
 
-from langsmith import traceable
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
+from langsmith import traceable
 
 from app.ai import prompts
 from app.ai.agent.llm_response_dto import ScopeDecision
@@ -244,7 +244,15 @@ async def out_of_scope(state: State, runtime: Runtime[Context]) -> dict[str, obj
 async def respond(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     """Run the one search/one draft path and assemble the final outcome."""
     context = runtime.context
-    decision = state["decision"]
+    # Re-coerced rather than trusted as-is: LangGraph's checkpoint serializer
+    # flattens StrEnum members (QueryIntent, QueryDecision are both StrEnum)
+    # to plain str on a resume/replay that reads this state back from a
+    # checkpoint instead of the live Python object still on the call stack -
+    # a single uninterrupted run never round-trips, so this only bites a
+    # fault-tolerance resume or a time-travel replay. Construction from an
+    # already-correct enum member is a no-op, so this is always safe.
+    intent = QueryIntent(state["intent"])
+    decision = QueryDecision(state["decision"])
     message = state.get("message")
     if message is None and decision is not QueryDecision.RETRIEVE:
         message = NON_RETRIEVAL_MESSAGES[decision]
@@ -297,7 +305,7 @@ async def respond(state: State, runtime: Runtime[Context]) -> dict[str, object]:
         "query",
         workspace_id=str(context.workspace_id),
         actor_id=str(context.actor.id),
-        intent=state["intent"].value,
+        intent=intent.value,
         decision=decision.value,
         reason=state["reason"],
         retrieval_performed=should_retrieve,
@@ -307,7 +315,7 @@ async def respond(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     )
     outcome = QueryOutcome(
         query=state["question"],
-        intent=state["intent"],
+        intent=intent,
         confidence=state["confidence"],
         decision=decision,
         reason=state["reason"],
