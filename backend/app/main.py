@@ -1,6 +1,12 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from dotenv import load_dotenv
+
+# Populates os.environ from backend/.env, not just Settings fields - needed so
+# SDKs that read env vars directly (e.g. langsmith) see values set there too.
+load_dotenv()
+
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 

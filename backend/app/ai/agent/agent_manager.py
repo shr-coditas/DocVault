@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NotRequired, TypedDict
 
+from langsmith import traceable
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
@@ -100,7 +101,7 @@ class State(TypedDict):
     context_resolution: NotRequired[ContextResolution]
     outcome: NotRequired[QueryOutcome]
 
-
+@traceable(name="guard", tags={"node": "guard", "graph": "docvault_query"})
 async def guard(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     question = state["question"]
     guardrails = await GuardrailService(settings=runtime.context.settings).run(question)
@@ -119,6 +120,7 @@ async def guard(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     }
 
 
+@traceable(name="classify", tags={"node": "classify", "graph": "docvault_query"})
 async def classify(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     context = runtime.context
     judgement = await RULES.classify(state["question"])
@@ -142,7 +144,7 @@ async def classify(state: State, runtime: Runtime[Context]) -> dict[str, object]
         }
     return {**update, "next_step": "rephrase"}
 
-
+@traceable(name="rephrase", tags={"node": "rephrase", "graph": "docvault_query"})
 async def rephrase(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     history = state["history"]
     resolver = runtime.context.resolver
@@ -183,6 +185,7 @@ async def rephrase(state: State, runtime: Runtime[Context]) -> dict[str, object]
     }
 
 
+@traceable(name="supervisor", tags={"node": "supervisor", "graph": "docvault_query", "llm_model_used": "gemini-3.1-flash-lite"})
 async def supervisor(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     """Use complete selected-document summaries only as a weak scope hint."""
     context = runtime.context
@@ -228,7 +231,7 @@ async def supervisor(state: State, runtime: Runtime[Context]) -> dict[str, objec
         "next_step": "respond" if result.in_scope else "out_of_scope",
     }
 
-
+@traceable(name="out_of_scope", tags={"node": "out_of_scope", "graph": "docvault_query"})
 async def out_of_scope(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     del runtime
     return {
@@ -237,7 +240,7 @@ async def out_of_scope(state: State, runtime: Runtime[Context]) -> dict[str, obj
         "message": prompts.DECLINE_MESSAGE,
     }
 
-
+@traceable(name="respond", tags={"node": "respond", "graph": "docvault_query"})
 async def respond(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     """Run the one search/one draft path and assemble the final outcome."""
     context = runtime.context
