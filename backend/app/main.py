@@ -10,6 +10,7 @@ load_dotenv()
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.ai.agent.checkpointer import checkpointer_lifespan
 from app.config import get_settings
 from app.db.session import dispose_engine
 from app.exceptions.handlers import register_exception_handlers
@@ -30,7 +31,8 @@ from app.utils.logging import configure_logging
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    yield
+    async with checkpointer_lifespan(get_settings().database_url):
+        yield
     await dispose_engine()
 
 

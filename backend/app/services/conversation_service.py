@@ -325,6 +325,7 @@ class ConversationService:
                 workspace_id,
                 data.content,
                 context_loader=load_context,
+                conversation_id=conversation_id,
             )
             final = self._final_from_outcome(outcome)
             # Search uses transaction-local database settings. Close the read

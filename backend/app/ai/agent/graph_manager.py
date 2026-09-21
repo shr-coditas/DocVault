@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Any
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
 from app.ai.agent.agent_manager import (
@@ -13,6 +14,7 @@ from app.ai.agent.agent_manager import (
     respond,
     supervisor,
 )
+from app.ai.agent.checkpointer import get_checkpointer
 
 
 def route(state: State) -> str:
@@ -20,7 +22,7 @@ def route(state: State) -> str:
     return state["next_step"]
 
 
-def build_graph() -> Any:
+def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> Any:
     builder = StateGraph(State, context_schema=Context)
 
     builder.add_node("guard", guard)
@@ -63,12 +65,24 @@ def build_graph() -> Any:
     # Respond assembles the final QueryOutcome.
     builder.add_edge("respond", END)
 
-    return builder.compile(name="docvault_query")
+    return builder.compile(name="docvault_query", checkpointer=checkpointer)
 
 
 @lru_cache(maxsize=1)
+def _cached_graph(checkpointer: BaseCheckpointSaver | None) -> Any:
+    return build_graph(checkpointer=checkpointer)
+
+
 def get_graph() -> Any:
-    return build_graph()
+    """The compiled graph, checkpointed whenever app startup has one ready.
+
+    Cached by the checkpointer instance (a process-wide singleton once
+    ``app.main``'s lifespan is running), so this still returns the same
+    compiled graph object on every call within one process - same as the old
+    parameterless ``@lru_cache`` did, just keyed on the current checkpointer
+    instead of always being ``None``.
+    """
+    return _cached_graph(get_checkpointer())
 
 
 def draw_graph() -> str:

@@ -1,6 +1,7 @@
 """Build the scope model and run one query turn."""
 
 import os
+import uuid
 from typing import Any
 
 from langchain_core.runnables import Runnable
@@ -48,14 +49,26 @@ async def run_workflow(
     user_question: str,
     execution: QueryExecutionContext,
     context: Context,
+    *,
+    thread_id: str | None = None,
 ) -> QueryOutcome:
-    """Run one bounded query turn and return the completed outcome."""
+    """Run one bounded query turn and return the completed outcome.
+
+    ``thread_id`` is the checkpointer's short-term-memory key - callers with a
+    real conversation pass its id, so the graph's own state (not just the
+    ``history`` already threaded through ``execution``) persists turn to turn.
+    Callers without one (the one-off ``/query`` endpoint) get a fresh random
+    id per call: the compiled graph requires *some* thread_id once a
+    checkpointer is attached, but a call with no conversation has nothing to
+    remember across, so a throwaway id is the correct scope.
+    """
     config={
     "recursion_limit": context.settings.agent_max_steps,
     "tags": ["docvault_query"],
     "metadata": {"workspace_id": str(context.workspace_id)},
     "run_name": f"docvault_query_{context.workspace_id}_{user_question[:20]}",
     "callbacks": _langfuse_callbacks(),
+    "configurable": {"thread_id": thread_id or str(uuid.uuid4())},
     }
     state = await get_graph().ainvoke(
         {

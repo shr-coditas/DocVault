@@ -87,6 +87,7 @@ class QueryService:
         document_id: uuid.UUID | None = None,
         document_ids: list[uuid.UUID] | None = None,
         context_loader: QueryContextLoader | None = None,
+        conversation_id: uuid.UUID | None = None,
     ) -> QueryOutcome:
         """Run the supervised graph, or the linear pipeline it replaced.
 
@@ -120,7 +121,8 @@ class QueryService:
         return await run_workflow(
             query,
             context,
-            Context(
+            thread_id=str(conversation_id) if conversation_id is not None else None,
+            context=Context(
                 actor=actor,
                 workspace_id=workspace_id,
                 search=self.search,

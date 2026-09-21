@@ -1,5 +1,14 @@
+import asyncio
 import os
+import sys
 from collections.abc import AsyncIterator, Iterator
+
+if sys.platform == "win32":
+    # psycopg3's async driver (used by the LangGraph Postgres checkpointer)
+    # refuses to run under Windows' default ProactorEventLoop. The real app
+    # only ever runs inside Linux Docker, where this doesn't apply - this is
+    # purely so `uv run pytest` works directly on a Windows dev machine.
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 os.environ.setdefault("CHUNK_MAX_TOKENS", "400")
 os.environ.setdefault("EMBEDDING_MODEL_NAME", "BAAI/bge-small-en-v1.5")
