@@ -4,13 +4,31 @@ import os
 import uuid
 from typing import Any
 
+import psycopg
+import structlog
 from langchain_core.runnables import Runnable
 
 from app.ai.agent.agent_manager import Context
+from app.ai.agent.checkpointer import get_checkpointer
 from app.ai.agent.graph_manager import get_graph
 from app.ai.agent.llm_response_dto import ScopeDecision
 from app.config import Settings
 from app.services.ai_types import QueryExecutionContext, QueryOutcome
+
+logger = structlog.stdlib.get_logger("docvault.agent")
+
+# What's worth one retry: the DB/network hiccupped, not that the turn failed.
+# Everything the graph itself might reasonably fail on - a provider outage,
+# an unsafe draft, an empty result - is already caught inside the nodes and
+# returned as a QueryOutcome value, never raised here. So an exception
+# reaching this point is, by construction, infra-shaped rather than a
+# business outcome - but only these specific types are trusted to mean that;
+# anything else propagates so a real bug is not silently retried and hidden.
+_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    ConnectionError,
+    psycopg.OperationalError,
+)
 
 
 def create_decision_model(settings: Settings) -> Runnable[Any, Any]:
@@ -70,15 +88,28 @@ async def run_workflow(
     "callbacks": _langfuse_callbacks(),
     "configurable": {"thread_id": thread_id or str(uuid.uuid4())},
     }
-    state = await get_graph().ainvoke(
-        {
-            "question": user_question,
-            "history": execution.history,
-            "document_summaries": execution.document_summaries,
-            "summaries_complete": execution.summaries_complete,
-        },
-        context=context,
-        config=config,
-    )
+    inputs = {
+        "question": user_question,
+        "history": execution.history,
+        "document_summaries": execution.document_summaries,
+        "summaries_complete": execution.summaries_complete,
+    }
+    graph = get_graph()
+    try:
+        state = await graph.ainvoke(inputs, context=context, config=config)
+    except _TRANSIENT_ERRORS as exc:
+        # With a checkpointer attached, `None` input resumes from the last
+        # completed super-step instead of the top of the turn - guard,
+        # classify, whatever already ran does not run again. Without one
+        # (get_checkpointer() is None outside app startup, e.g. scripts and
+        # most tests) there is no checkpoint to resume from, so the only
+        # correct retry is a full re-run with the original inputs.
+        logger.warning(
+            "graph_run_resumed_after_transient_failure",
+            thread_id=config["configurable"]["thread_id"],
+            failure_type=type(exc).__name__,
+        )
+        retry_input = None if get_checkpointer() is not None else inputs
+        state = await graph.ainvoke(retry_input, context=context, config=config)
     outcome: QueryOutcome = state["outcome"]
     return outcome
