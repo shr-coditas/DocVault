@@ -270,6 +270,20 @@ class DraftAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class QueryInterrupt:
+    """A turn paused at a human-in-the-loop gate, awaiting an answer.
+
+    Returned instead of a ``QueryOutcome`` from the graph path only - the
+    legacy pipeline has no interrupt to pause on. See docs/decisions.md,
+    2026-09-22, and ``agent_manager.scope_gate``.
+    """
+
+    type: str
+    question: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class QueryOutcome:
     query: str
     intent: QueryIntent

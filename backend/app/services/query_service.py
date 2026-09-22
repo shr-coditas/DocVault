@@ -16,6 +16,7 @@ from app.services.ai_types import (
     QueryDecision,
     QueryExecutionContext,
     QueryIntent,
+    QueryInterrupt,
     QueryOutcome,
     SearchHit,
     SearchMode,
@@ -88,13 +89,18 @@ class QueryService:
         document_ids: list[uuid.UUID] | None = None,
         context_loader: QueryContextLoader | None = None,
         conversation_id: uuid.UUID | None = None,
-    ) -> QueryOutcome:
+    ) -> QueryOutcome | QueryInterrupt:
         """Run the supervised graph, or the linear pipeline it replaced.
 
         The graph needs both a supervisor to decide and an answerer to write,
         and a deployment can be missing either. Falling back rather than failing
         keeps a workspace with no provider key usable: it still guards,
         classifies, retrieves, and hands back the passages it found.
+
+        May return a ``QueryInterrupt`` instead of a completed outcome if the
+        graph paused at the HITL scope-confirmation gate - only the graph path
+        can pause, so the legacy pipeline never returns one. Callers resume
+        with ``resume``, on the same ``conversation_id``.
         """
         if not self.settings.agent_enabled or self.supervisor is None or self.answers is None:
             return await self._handle_legacy(
@@ -152,7 +158,7 @@ class QueryService:
         document_ids: list[uuid.UUID] | None = None,
         context_loader: QueryContextLoader | None = None,
         conversation_id: uuid.UUID | None = None,
-    ) -> AsyncIterator[str | QueryOutcome]:
+    ) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
         """Like ``handle``, but yield the answer as it is written.
 
         Yields token deltas (``str``) followed by exactly one ``QueryOutcome`` -
@@ -204,6 +210,67 @@ class QueryService:
                 mode=mode,
                 resolver=self.resolver,
             ),
+        ):
+            yield item
+
+    def _resume_context(
+        self,
+        actor: User,
+        workspace_id: uuid.UUID,
+        context: QueryExecutionContext,
+    ) -> Any:
+        """Only the graph path can pause, so only the graph path can resume."""
+        if self.supervisor is None or self.answers is None:
+            raise RuntimeError("resume requires the agent graph to be configured")
+
+        from app.ai.agent import Context
+
+        return Context(
+            actor=actor,
+            workspace_id=workspace_id,
+            search=self.search,
+            answers=self.answers,
+            supervisor=self.supervisor,
+            settings=self.settings,
+            document_ids=context.document_ids,
+            unavailable_documents=context.unavailable_documents,
+            resolver=self.resolver,
+        )
+
+    async def resume(
+        self,
+        actor: User,
+        workspace_id: uuid.UUID,
+        answer: str,
+        *,
+        conversation_id: uuid.UUID,
+        context: QueryExecutionContext,
+    ) -> QueryOutcome | QueryInterrupt:
+        """Resume a turn paused at the HITL scope-confirmation gate."""
+        from app.ai.agent import resume_workflow
+
+        return await resume_workflow(
+            answer,
+            self._resume_context(actor, workspace_id, context),
+            thread_id=str(conversation_id),
+        )
+
+    async def resume_stream(
+        self,
+        actor: User,
+        workspace_id: uuid.UUID,
+        answer: str,
+        *,
+        conversation_id: uuid.UUID,
+        context: QueryExecutionContext,
+    ) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
+        """Like ``resume``, but yield the answer as it is written."""
+        from app.ai.agent import resume_workflow_stream
+
+        async for item in resume_workflow_stream(
+            answer,
+            self._resume_context(actor, workspace_id, context),
+            thread_id=str(conversation_id),
         ):
             yield item
 

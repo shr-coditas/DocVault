@@ -8,13 +8,14 @@ from typing import Any
 import psycopg
 import structlog
 from langchain_core.runnables import Runnable
+from langgraph.types import Command
 
 from app.ai.agent.agent_manager import Context
 from app.ai.agent.checkpointer import get_checkpointer
 from app.ai.agent.graph_manager import get_graph
 from app.ai.agent.llm_response_dto import ScopeDecision
 from app.config import Settings
-from app.services.ai_types import QueryExecutionContext, QueryOutcome
+from app.services.ai_types import QueryExecutionContext, QueryInterrupt, QueryOutcome
 
 logger = structlog.stdlib.get_logger("docvault.agent")
 
@@ -84,13 +85,52 @@ def _run_inputs(user_question: str, execution: QueryExecutionContext) -> dict[st
     }
 
 
+def _resume_config(context: Context, thread_id: str) -> dict[str, Any]:
+    return {
+        "recursion_limit": context.settings.agent_max_steps,
+        "tags": ["docvault_query", "docvault_query_resume"],
+        "metadata": {"workspace_id": str(context.workspace_id)},
+        "run_name": f"docvault_query_resume_{context.workspace_id}",
+        "callbacks": _langfuse_callbacks(),
+        "configurable": {"thread_id": thread_id},
+    }
+
+
+def _interrupt_from_value(value: dict[str, Any]) -> QueryInterrupt:
+    return QueryInterrupt(type=value["type"], question=value["question"], reason=value["reason"])
+
+
+def _interrupt_or_outcome(state: dict[str, Any]) -> QueryOutcome | QueryInterrupt:
+    interrupts = state.get("__interrupt__")
+    if interrupts:
+        return _interrupt_from_value(interrupts[0].value)
+    outcome: QueryOutcome = state["outcome"]
+    return outcome
+
+
+async def _interrupt_from_state(config: dict[str, Any]) -> QueryInterrupt:
+    """Read a pending interrupt off the checkpoint once a stream ends short.
+
+    ``astream``'s ``"values"``/``"custom"`` modes do not reliably surface
+    ``__interrupt__`` the way ``ainvoke``'s return value does, so a stream
+    that ends without ever producing an ``outcome`` falls back to the
+    checkpoint's own state snapshot - the stable, documented way to read a
+    pause regardless of streaming mode.
+    """
+    snapshot = await get_graph().aget_state(config)
+    interrupts = [item for task in snapshot.tasks for item in task.interrupts]
+    if not interrupts:
+        raise RuntimeError("the graph stream ended without a final outcome or interrupt")
+    return _interrupt_from_value(interrupts[0].value)
+
+
 async def run_workflow(
     user_question: str,
     execution: QueryExecutionContext,
     context: Context,
     *,
     thread_id: str | None = None,
-) -> QueryOutcome:
+) -> QueryOutcome | QueryInterrupt:
     """Run one bounded query turn and return the completed outcome.
 
     ``thread_id`` is the checkpointer's short-term-memory key - callers with a
@@ -100,6 +140,10 @@ async def run_workflow(
     id per call: the compiled graph requires *some* thread_id once a
     checkpointer is attached, but a call with no conversation has nothing to
     remember across, so a throwaway id is the correct scope.
+
+    May return a ``QueryInterrupt`` instead of a completed outcome if the
+    graph paused at the HITL scope-confirmation gate - the caller resumes it
+    with ``resume_workflow``, on the same ``thread_id``.
     """
     resolved_thread_id = thread_id or str(uuid.uuid4())
     config = _run_config(user_question, context, resolved_thread_id)
@@ -121,8 +165,7 @@ async def run_workflow(
         )
         retry_input = None if get_checkpointer() is not None else inputs
         state = await graph.ainvoke(retry_input, context=context, config=config)
-    outcome: QueryOutcome = state["outcome"]
-    return outcome
+    return _interrupt_or_outcome(state)
 
 
 async def run_workflow_stream(
@@ -131,15 +174,17 @@ async def run_workflow_stream(
     context: Context,
     *,
     thread_id: str | None = None,
-) -> AsyncIterator[str | QueryOutcome]:
+) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
     """Like ``run_workflow``, but yield the answer as it is written.
 
     Yields token deltas (``str``) written by the ``respond`` node's
-    ``get_stream_writer()`` calls, in order, then exactly one ``QueryOutcome``
-    as the last item - the same value ``run_workflow`` would have returned
-    outright. Guard/classify/rephrase/supervisor still run to completion
-    before the first token can appear; only the generation step inside
-    ``respond`` streams.
+    ``get_stream_writer()`` calls, in order, then exactly one
+    ``QueryOutcome``/``QueryInterrupt`` as the last item - the same value
+    ``run_workflow`` would have returned outright. Guard/classify/rephrase/
+    supervisor still run to completion before the first token can appear;
+    only the generation step inside ``respond`` streams, and a paused turn
+    (the scope-confirmation gate) yields no tokens at all, since ``respond``
+    never runs before the pause.
 
     No transient-error retry here, unlike ``run_workflow``: a retry after a
     partial stream would either re-emit tokens the caller already forwarded to
@@ -161,6 +206,53 @@ async def run_workflow_stream(
                 yield text
         elif mode == "values":
             final_state = payload
-    if final_state is None or "outcome" not in final_state:
-        raise RuntimeError("the graph stream ended without a final outcome")
-    yield final_state["outcome"]
+    if final_state is not None and "outcome" in final_state:
+        yield final_state["outcome"]
+        return
+    yield await _interrupt_from_state(config)
+
+
+async def resume_workflow(
+    answer: str,
+    context: Context,
+    *,
+    thread_id: str,
+) -> QueryOutcome | QueryInterrupt:
+    """Resume a turn paused at the HITL scope-confirmation gate.
+
+    ``answer`` becomes ``scope_gate``'s ``interrupt()`` return value; only a
+    literal ``"yes"`` (case/whitespace-insensitive) proceeds to retrieval,
+    anything else declines. No transient-error retry here, for the same
+    reason ``run_workflow_stream`` has none: unlike a fresh turn, ``None``
+    would resume from the last checkpoint rather than re-supplying the human
+    answer, so a blind retry could silently drop it.
+    """
+    config = _resume_config(context, thread_id)
+    graph = get_graph()
+    state = await graph.ainvoke(Command(resume=answer), context=context, config=config)
+    return _interrupt_or_outcome(state)
+
+
+async def resume_workflow_stream(
+    answer: str,
+    context: Context,
+    *,
+    thread_id: str,
+) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
+    """Like ``resume_workflow``, but yield the answer as it is written."""
+    config = _resume_config(context, thread_id)
+    graph = get_graph()
+    final_state: dict[str, Any] | None = None
+    async for mode, payload in graph.astream(
+        Command(resume=answer), context=context, config=config, stream_mode=["custom", "values"]
+    ):
+        if mode == "custom" and isinstance(payload, dict):
+            text = payload.get("text")
+            if text:
+                yield text
+        elif mode == "values":
+            final_state = payload
+    if final_state is not None and "outcome" in final_state:
+        yield final_state["outcome"]
+        return
+    yield await _interrupt_from_state(config)

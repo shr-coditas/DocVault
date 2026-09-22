@@ -16,8 +16,9 @@ from app.config import get_settings
 from app.controller.conversation_controller.dto.conversation_dto import (
     ConversationCreate,
     ConversationMessageCreate,
+    ConversationMessageResume,
 )
-from app.exceptions import NotFoundError, UnprocessableEntityError
+from app.exceptions import ConflictError, NotFoundError, UnprocessableEntityError
 from app.models.conversation import (
     Conversation,
     ConversationDocument,
@@ -39,6 +40,7 @@ from app.services.ai_types import (
     DocumentBrief,
     QueryDecision,
     QueryExecutionContext,
+    QueryInterrupt,
     QueryOutcome,
     SearchHit,
     UnavailableDocument,
@@ -51,6 +53,10 @@ DEFAULT_CONVERSATION_TITLE = "New conversation"
 REDACTED_ANSWER_MESSAGE = (
     "This answer is unavailable because access to one or more of its sources changed."
 )
+# What a pending scope-confirmation becomes when a new message supersedes it
+# instead of being resumed. See docs/decisions.md, 2026-09-22: no lease, no
+# expiry - a fresh message is the only thing that cancels a pending gate.
+SUPERSEDED_MESSAGE = "This request was superseded by a new message."
 
 logger = structlog.stdlib.get_logger("docvault.conversation")
 
@@ -123,6 +129,10 @@ class _FinalTurn:
 
 def _source_key(hit: SearchHit) -> uuid.UUID:
     return hit.chunk_id
+
+
+def _interrupt_payload(interrupt: QueryInterrupt) -> dict[str, str]:
+    return {"type": interrupt.type, "question": interrupt.question, "reason": interrupt.reason}
 
 
 def _encode_cursor(updated_at: datetime, conversation_id: uuid.UUID) -> str:
@@ -246,6 +256,20 @@ class ConversationService:
         documents = await self.repository.list_documents(conversation.id)
         return ConversationRecord(conversation, tuple(documents))
 
+    async def has_pending_confirmation(
+        self, actor: User, workspace_id: uuid.UUID, conversation_id: uuid.UUID
+    ) -> bool:
+        """Ownership-checked existence check for the resume-stream router.
+
+        Lets a missing pending confirmation surface as a real 409 before the
+        SSE response starts, the same way ``get_owned`` lets a missing
+        conversation surface as a real 404 there - once streaming begins the
+        status code is already committed.
+        """
+        await self.get_owned(actor, workspace_id, conversation_id)
+        pending = await self.repository.pending_awaiting_input(conversation_id)
+        return pending is not None
+
     async def delete_owned(
         self, actor: User, workspace_id: uuid.UUID, conversation_id: uuid.UUID
     ) -> None:
@@ -328,7 +352,9 @@ class ConversationService:
                 context_loader=load_context,
                 conversation_id=conversation_id,
             )
-            final = self._final_from_outcome(outcome)
+            final = (
+                None if isinstance(outcome, QueryInterrupt) else self._final_from_outcome(outcome)
+            )
             # Search uses transaction-local database settings. Close the read
             # transaction before the short message-write transaction.
             await self.session.rollback()
@@ -343,6 +369,11 @@ class ConversationService:
             )
             raise
 
+        if isinstance(outcome, QueryInterrupt):
+            return await self._persist_pending_turn(
+                actor_id, workspace_id, conversation_id, data, outcome
+            )
+        assert final is not None
         return await self._persist_turn(actor_id, workspace_id, conversation_id, data, final)
 
     async def submit_message_stream(
@@ -359,7 +390,9 @@ class ConversationService:
         the same value ``submit_message`` would have returned outright.
         Persistence only starts after the last token, unchanged from the
         synchronous path: a client that disconnects mid-stream leaves nothing
-        half-written.
+        half-written. A turn paused at the HITL gate yields no tokens at all
+        (see ``submit_message``) and the final ``MessageSubmission`` carries
+        an ``awaiting_input`` assistant message instead of a completed one.
         """
         if self.query is None:
             raise RuntimeError("conversation query service is not configured")
@@ -375,7 +408,7 @@ class ConversationService:
             raise NotFoundError("conversation not found")
         before_sequence = await self.repository.next_sequence(conversation_id)
 
-        outcome: QueryOutcome | None = None
+        outcome: QueryOutcome | QueryInterrupt | None = None
         try:
 
             async def load_context() -> QueryExecutionContext:
@@ -398,7 +431,9 @@ class ConversationService:
                 else:
                     outcome = item
             assert outcome is not None
-            final = self._final_from_outcome(outcome)
+            final = (
+                None if isinstance(outcome, QueryInterrupt) else self._final_from_outcome(outcome)
+            )
             await self.session.rollback()
         except Exception as exc:
             await self.session.rollback()
@@ -411,16 +446,29 @@ class ConversationService:
             )
             raise
 
+        if isinstance(outcome, QueryInterrupt):
+            yield await self._persist_pending_turn(
+                actor_id, workspace_id, conversation_id, data, outcome
+            )
+            return
+        assert final is not None
         yield await self._persist_turn(actor_id, workspace_id, conversation_id, data, final)
 
-    async def _persist_turn(
+    async def _prepare_turn(
         self,
         actor_id: uuid.UUID,
         workspace_id: uuid.UUID,
         conversation_id: uuid.UUID,
         data: ConversationMessageCreate,
-        final: _FinalTurn,
-    ) -> MessageSubmission:
+    ) -> tuple[ConversationMessage, int]:
+        """Lock the conversation, supersede any stale pending gate, and build
+        the user message row.
+
+        Returns the (unpersisted) user message and the sequence the caller's
+        assistant row should use; the caller adds both to the session and
+        commits. A new message is what cancels a pending scope-confirmation
+        (see ``SUPERSEDED_MESSAGE``) - there is no lease or expiry.
+        """
         conversation = await self.repository.get_owned_for_update(
             conversation_id,
             workspace_id=workspace_id,
@@ -430,7 +478,13 @@ class ConversationService:
             await self.session.rollback()
             raise NotFoundError("conversation not found")
 
-        now = datetime.now(UTC)
+        pending = await self.repository.pending_awaiting_input(conversation_id)
+        if pending is not None:
+            pending.status = MessageStatus.FAILED
+            pending.kind = MessageKind.ERROR
+            pending.content = SUPERSEDED_MESSAGE
+            pending.interrupt_payload = None
+
         first_sequence = await self.repository.next_sequence(conversation_id)
         user_message = ConversationMessage(
             id=uuid7(),
@@ -443,10 +497,23 @@ class ConversationService:
             input_tokens=None,
             output_tokens=None,
         )
+        return user_message, first_sequence + 1
+
+    async def _persist_turn(
+        self,
+        actor_id: uuid.UUID,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        data: ConversationMessageCreate,
+        final: _FinalTurn,
+    ) -> MessageSubmission:
+        user_message, assistant_sequence = await self._prepare_turn(
+            actor_id, workspace_id, conversation_id, data
+        )
         assistant_message = ConversationMessage(
             id=uuid7(),
             conversation_id=conversation_id,
-            sequence=first_sequence + 1,
+            sequence=assistant_sequence,
             role=MessageRole.ASSISTANT,
             status=final.status,
             kind=final.kind,
@@ -456,7 +523,7 @@ class ConversationService:
         )
         self.repository.add_messages([user_message, assistant_message])
         self.repository.add_sources(self._message_sources(assistant_message.id, final))
-        await self.repository.touch_conversation(conversation_id, updated_at=now)
+        await self.repository.touch_conversation(conversation_id, updated_at=datetime.now(UTC))
         await self.session.commit()
         await self.session.refresh(user_message)
         await self.session.refresh(assistant_message)
@@ -477,6 +544,263 @@ class ConversationService:
                 [user_message, assistant_message],
             )
         )
+
+    async def _persist_pending_turn(
+        self,
+        actor_id: uuid.UUID,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        data: ConversationMessageCreate,
+        interrupt: QueryInterrupt,
+    ) -> MessageSubmission:
+        """Persist a turn that paused at the HITL gate instead of completing.
+
+        The assistant row carries no kind/content (the ``lifecycle`` check
+        forbids it for ``awaiting_input`` - see migration ``f2c8a913e647``);
+        the pending question lives in ``interrupt_payload`` instead.
+        """
+        user_message, assistant_sequence = await self._prepare_turn(
+            actor_id, workspace_id, conversation_id, data
+        )
+        assistant_message = ConversationMessage(
+            id=uuid7(),
+            conversation_id=conversation_id,
+            sequence=assistant_sequence,
+            role=MessageRole.ASSISTANT,
+            status=MessageStatus.AWAITING_INPUT,
+            kind=None,
+            content=None,
+            input_tokens=None,
+            output_tokens=None,
+            interrupt_payload=_interrupt_payload(interrupt),
+        )
+        self.repository.add_messages([user_message, assistant_message])
+        await self.repository.touch_conversation(conversation_id, updated_at=datetime.now(UTC))
+        await self.session.commit()
+        await self.session.refresh(user_message)
+        await self.session.refresh(assistant_message)
+        logger.info(
+            "conversation_turn_paused",
+            conversation_id=str(conversation_id),
+            actor_id=str(actor_id),
+            reason=interrupt.reason,
+        )
+        return MessageSubmission(
+            await self._project_messages(
+                actor_id,
+                workspace_id,
+                [user_message, assistant_message],
+            )
+        )
+
+    async def resume_message(
+        self,
+        actor: User,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        data: ConversationMessageResume,
+    ) -> MessageSubmission:
+        """Answer a pending HITL scope-confirmation gate and finish the turn."""
+        if self.query is None:
+            raise RuntimeError("conversation query service is not configured")
+
+        actor_id = actor.id
+        conversation = await self.repository.get_owned(
+            conversation_id,
+            workspace_id=workspace_id,
+            creator_id=actor_id,
+        )
+        if conversation is None:
+            await self.session.rollback()
+            raise NotFoundError("conversation not found")
+        pending = await self.repository.pending_awaiting_input(conversation_id)
+        if pending is None:
+            await self.session.rollback()
+            raise ConflictError("this conversation has no pending confirmation to resume")
+        pending_id = pending.id
+
+        try:
+            execution = await self._query_context(
+                actor_id,
+                workspace_id,
+                conversation_id,
+                before_sequence=pending.sequence,
+            )
+            outcome = await self.query.resume(
+                actor,
+                workspace_id,
+                data.answer,
+                conversation_id=conversation_id,
+                context=execution,
+            )
+            final = (
+                None if isinstance(outcome, QueryInterrupt) else self._final_from_outcome(outcome)
+            )
+            await self.session.rollback()
+        except Exception as exc:
+            await self.session.rollback()
+            logger.error(
+                "conversation_turn_resume_failed",
+                conversation_id=str(conversation_id),
+                actor_id=str(actor_id),
+                failure_type=type(exc).__name__,
+            )
+            raise
+
+        if isinstance(outcome, QueryInterrupt):
+            return await self._update_pending_message(
+                actor_id, workspace_id, conversation_id, pending_id, outcome
+            )
+        assert final is not None
+        return await self._finalize_pending_message(
+            actor_id, workspace_id, conversation_id, pending_id, final
+        )
+
+    async def resume_message_stream(
+        self,
+        actor: User,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        data: ConversationMessageResume,
+    ) -> AsyncIterator[str | MessageSubmission]:
+        """Like ``resume_message``, but yield the answer as it is written."""
+        if self.query is None:
+            raise RuntimeError("conversation query service is not configured")
+
+        actor_id = actor.id
+        conversation = await self.repository.get_owned(
+            conversation_id,
+            workspace_id=workspace_id,
+            creator_id=actor_id,
+        )
+        if conversation is None:
+            await self.session.rollback()
+            raise NotFoundError("conversation not found")
+        pending = await self.repository.pending_awaiting_input(conversation_id)
+        if pending is None:
+            await self.session.rollback()
+            raise ConflictError("this conversation has no pending confirmation to resume")
+        pending_id = pending.id
+
+        outcome: QueryOutcome | QueryInterrupt | None = None
+        try:
+            execution = await self._query_context(
+                actor_id,
+                workspace_id,
+                conversation_id,
+                before_sequence=pending.sequence,
+            )
+            async for item in self.query.resume_stream(
+                actor,
+                workspace_id,
+                data.answer,
+                conversation_id=conversation_id,
+                context=execution,
+            ):
+                if isinstance(item, str):
+                    yield item
+                else:
+                    outcome = item
+            assert outcome is not None
+            final = (
+                None if isinstance(outcome, QueryInterrupt) else self._final_from_outcome(outcome)
+            )
+            await self.session.rollback()
+        except Exception as exc:
+            await self.session.rollback()
+            logger.error(
+                "conversation_turn_resume_failed",
+                conversation_id=str(conversation_id),
+                actor_id=str(actor_id),
+                failure_type=type(exc).__name__,
+            )
+            raise
+
+        if isinstance(outcome, QueryInterrupt):
+            yield await self._update_pending_message(
+                actor_id, workspace_id, conversation_id, pending_id, outcome
+            )
+            return
+        assert final is not None
+        yield await self._finalize_pending_message(
+            actor_id, workspace_id, conversation_id, pending_id, final
+        )
+
+    async def _finalize_pending_message(
+        self,
+        actor_id: uuid.UUID,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        pending_id: uuid.UUID,
+        final: _FinalTurn,
+    ) -> MessageSubmission:
+        conversation = await self.repository.get_owned_for_update(
+            conversation_id,
+            workspace_id=workspace_id,
+            creator_id=actor_id,
+        )
+        if conversation is None:
+            await self.session.rollback()
+            raise NotFoundError("conversation not found")
+        pending = await self.repository.get_message_for_update(
+            pending_id, conversation_id=conversation_id
+        )
+        if pending is None or pending.status != MessageStatus.AWAITING_INPUT:
+            await self.session.rollback()
+            raise ConflictError("this conversation has no pending confirmation to resume")
+
+        pending.status = final.status
+        pending.kind = final.kind
+        pending.content = final.content
+        pending.input_tokens = final.input_tokens
+        pending.output_tokens = final.output_tokens
+        pending.interrupt_payload = None
+        self.repository.add_sources(self._message_sources(pending.id, final))
+        await self.repository.touch_conversation(conversation_id, updated_at=datetime.now(UTC))
+        await self.session.commit()
+        await self.session.refresh(pending)
+        logger.info(
+            "conversation_turn_resumed",
+            conversation_id=str(conversation_id),
+            actor_id=str(actor_id),
+            kind=final.kind.value,
+        )
+        return MessageSubmission(await self._project_messages(actor_id, workspace_id, [pending]))
+
+    async def _update_pending_message(
+        self,
+        actor_id: uuid.UUID,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        pending_id: uuid.UUID,
+        interrupt: QueryInterrupt,
+    ) -> MessageSubmission:
+        """A resume that itself paused again - refreshes the same pending row.
+
+        ``scope_gate`` is the graph's only interrupt point today, so this
+        should not happen in practice; handled for structural correctness
+        rather than an assumption that a second gate is never added.
+        """
+        conversation = await self.repository.get_owned_for_update(
+            conversation_id,
+            workspace_id=workspace_id,
+            creator_id=actor_id,
+        )
+        if conversation is None:
+            await self.session.rollback()
+            raise NotFoundError("conversation not found")
+        pending = await self.repository.get_message_for_update(
+            pending_id, conversation_id=conversation_id
+        )
+        if pending is None or pending.status != MessageStatus.AWAITING_INPUT:
+            await self.session.rollback()
+            raise ConflictError("this conversation has no pending confirmation to resume")
+
+        pending.interrupt_payload = _interrupt_payload(interrupt)
+        await self.repository.touch_conversation(conversation_id, updated_at=datetime.now(UTC))
+        await self.session.commit()
+        await self.session.refresh(pending)
+        return MessageSubmission(await self._project_messages(actor_id, workspace_id, [pending]))
 
     @staticmethod
     def _final_from_outcome(outcome: QueryOutcome) -> _FinalTurn:

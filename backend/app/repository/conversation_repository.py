@@ -12,7 +12,9 @@ from app.models.conversation import (
     Conversation,
     ConversationDocument,
     ConversationMessage,
+    MessageRole,
     MessageSource,
+    MessageStatus,
 )
 
 
@@ -177,6 +179,30 @@ class ConversationRepository:
             (user_message, assistant_message)
             for user_message, assistant_message in (await self.session.execute(stmt)).all()
         ]
+
+    async def pending_awaiting_input(
+        self, conversation_id: uuid.UUID
+    ) -> ConversationMessage | None:
+        """The one assistant row paused at a HITL gate, if any. See Slice 6H."""
+        stmt = select(ConversationMessage).where(
+            ConversationMessage.conversation_id == conversation_id,
+            ConversationMessage.role == MessageRole.ASSISTANT,
+            ConversationMessage.status == MessageStatus.AWAITING_INPUT,
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_message_for_update(
+        self, message_id: uuid.UUID, *, conversation_id: uuid.UUID
+    ) -> ConversationMessage | None:
+        stmt = (
+            select(ConversationMessage)
+            .where(
+                ConversationMessage.id == message_id,
+                ConversationMessage.conversation_id == conversation_id,
+            )
+            .with_for_update()
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
 
     async def touch_conversation(self, conversation_id: uuid.UUID, *, updated_at: datetime) -> None:
         await self.session.execute(

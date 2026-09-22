@@ -8,14 +8,17 @@ from app.controller.conversation_controller.dto.conversation_dto import (
     ConversationCreate,
     ConversationDocumentOut,
     ConversationMessageCreate,
+    ConversationMessageInterruptOut,
     ConversationMessageOut,
     ConversationMessagePageOut,
+    ConversationMessageResume,
     ConversationMessageSourceOut,
     ConversationMessageSubmissionOut,
     ConversationOut,
     ConversationPageOut,
     UnavailableConversationDocumentOut,
 )
+from app.models.conversation import MessageStatus
 from app.models.user import User
 from app.services.conversation_service import (
     REDACTED_ANSWER_MESSAGE,
@@ -75,6 +78,9 @@ def _message_out(record: MessageRecord) -> ConversationMessageOut:
             created_at=message.created_at,
             updated_at=message.updated_at,
         )
+    interrupt = None
+    if message.interrupt_payload is not None:
+        interrupt = ConversationMessageInterruptOut(**message.interrupt_payload)
     return ConversationMessageOut(
         id=message.id,
         sequence=message.sequence,
@@ -83,6 +89,7 @@ def _message_out(record: MessageRecord) -> ConversationMessageOut:
         kind=message.kind,
         content=message.content,
         redacted=False,
+        interrupt=interrupt,
         sources=[
             ConversationMessageSourceOut(
                 id=source.id,
@@ -109,6 +116,10 @@ def _submission_out(submission: MessageSubmission) -> ConversationMessageSubmiss
     return ConversationMessageSubmissionOut(
         messages=[_message_out(message) for message in submission.messages],
     )
+
+
+def _is_paused(submission: ConversationMessageSubmissionOut) -> bool:
+    return any(message.status == MessageStatus.AWAITING_INPUT for message in submission.messages)
 
 
 async def create_conversation(
@@ -207,7 +218,53 @@ async def submit_message_stream(
                 yield f"event: token\ndata: {json.dumps(item)}\n\n"
             else:
                 submission = _submission_out(item)
-                yield f"event: done\ndata: {submission.model_dump_json()}\n\n"
+                event = "interrupt" if _is_paused(submission) else "done"
+                yield f"event: {event}\ndata: {submission.model_dump_json()}\n\n"
+    except Exception as exc:
+        logger.error(
+            "conversation_stream_failed",
+            conversation_id=str(conversation_id),
+            actor_id=str(user.id),
+            failure_type=type(exc).__name__,
+        )
+        yield (
+            "event: error\n"
+            f"data: {json.dumps('The answer could not be completed. Please try again.')}\n\n"
+        )
+
+
+async def resume_message(
+    workspace_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    data: ConversationMessageResume,
+    user: User,
+    service: ConversationService,
+) -> ConversationMessageSubmissionOut:
+    submission = await service.resume_message(user, workspace_id, conversation_id, data)
+    return _submission_out(submission)
+
+
+async def resume_message_stream(
+    workspace_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    data: ConversationMessageResume,
+    user: User,
+    service: ConversationService,
+) -> AsyncIterator[str]:
+    """Server-Sent Events for a resume call - same event shapes as ``submit_message_stream``.
+
+    A ``yes`` answer streams tokens then ``done``; a ``no`` (or a second
+    pause - see ``_update_pending_message``) streams no tokens and emits
+    ``interrupt`` or ``done`` with no ``token`` events at all.
+    """
+    try:
+        async for item in service.resume_message_stream(user, workspace_id, conversation_id, data):
+            if isinstance(item, str):
+                yield f"event: token\ndata: {json.dumps(item)}\n\n"
+            else:
+                submission = _submission_out(item)
+                event = "interrupt" if _is_paused(submission) else "done"
+                yield f"event: {event}\ndata: {submission.model_dump_json()}\n\n"
     except Exception as exc:
         logger.error(
             "conversation_stream_failed",

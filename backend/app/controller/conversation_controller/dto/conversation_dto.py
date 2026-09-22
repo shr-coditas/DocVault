@@ -57,6 +57,20 @@ class ConversationMessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
 
 
+class ConversationMessageResume(BaseModel):
+    """Answer to a pending HITL scope-confirmation gate. See Slice 6H."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str = Field(min_length=1, max_length=20)
+
+
+class ConversationMessageInterruptOut(BaseModel):
+    type: str
+    question: str
+    reason: str
+
+
 class ConversationMessageSourceOut(BaseModel):
     id: uuid.UUID
     document_id: uuid.UUID
@@ -87,6 +101,7 @@ class ConversationMessageOut(BaseModel):
     redacted: bool = False
     sources: list[ConversationMessageSourceOut] = Field(default_factory=list)
     unavailable_documents: list[UnavailableConversationDocumentOut] = Field(default_factory=list)
+    interrupt: ConversationMessageInterruptOut | None = None
     input_tokens: int | None
     output_tokens: int | None
     created_at: datetime
