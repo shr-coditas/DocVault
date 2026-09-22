@@ -1022,3 +1022,41 @@ the whole document.
   otherwise one search, one cited draft, deterministic output validation, and
   one response; the former supervisor-controlled search and draft loops are
   removed.
+
+## 2026-09-22 - a narrow paused state for one human-in-the-loop gate, not leased turns again
+
+Slice 6H adds one HITL confirmation at the supervisor step: when the
+rule-based classifier was not confident a question was out of scope but the
+LLM supervisor still declines it, the graph pauses with `interrupt()` and asks
+whether to search anyway, instead of declining outright. This reintroduces a
+non-terminal `awaiting_input` message status, which both the 2026-08-25
+decision above and 6F name explicitly: "no durable turn identity, lease, or
+pending state," and it "must not be introduced as an internal LangGraph
+detail." Worth recording why this is not that decision reversed.
+
+- **No lease, no token, no expiry, no takeover.** The leased-turn protocol
+  removed on 2026-08-25 solved retries, duplicate submissions, concurrent
+  workers and resumable polling with a `turn_id`, lease token, expiry and
+  takeover fencing. None of that machinery returns. A conversation holds at
+  most one pending confirmation and there is nothing to time out or contest.
+- **A fresh message cancels the pending state outright, rather than resuming
+  it.** If the user sends a new message instead of answering yes or no, the
+  stale `awaiting_input` row is marked terminal and a normal new turn starts.
+  Only an explicit resume call against that exact pending message continues
+  the paused graph. There is no polling endpoint and no turn-status surface -
+  the thing 6G deferred stays deferred.
+- **The pending state is a thin, user-visible reflection of the checkpoint
+  already being added.** `feature/langgraph-persistence` gives every
+  conversation a Postgres-backed LangGraph checkpoint keyed by
+  `conversation_id`. The 2026-08-13 decision that "LangGraph checkpoints will
+  be internal execution state, never the canonical user-visible record" still
+  holds - the checkpoint holds the actual resume point; `awaiting_input` only
+  tells the UI one exists to resume. No second execution-state system is
+  introduced.
+- **The migration is additive and reversible.** `f2c8a913e647` widens the
+  `status` and `lifecycle` CHECK constraints on `messages` and adds a nullable
+  `interrupt_payload` JSONB column holding the pending question. `downgrade()`
+  relabels any `awaiting_input` row to `failed` before narrowing the
+  constraints back, so the round-trip never fails on live data. The migration
+  is not applied to any shared database until the feature is confirmed to
+  ship.

@@ -4,6 +4,7 @@ import uuid
 from enum import StrEnum
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -23,6 +24,10 @@ class MessageStatus(StrEnum):
     PENDING = "pending"
     COMPLETE = "complete"
     FAILED = "failed"
+    # Added for Slice 6H (see docs/decisions.md, 2026-09-22): a graph run
+    # paused on the HITL scope-confirmation gate. No kind or content yet -
+    # those only land once the row reaches a terminal status.
+    AWAITING_INPUT = "awaiting_input"
 
 
 class MessageKind(StrEnum):
@@ -122,7 +127,9 @@ class ConversationMessage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(role = 'user' and status = 'complete' and kind is null "
             "and content is not null) or "
             "(role = 'assistant' and status in ('complete', 'failed') "
-            "and kind is not null and content is not null)",
+            "and kind is not null and content is not null) or "
+            "(role = 'assistant' and status = 'awaiting_input' "
+            "and kind is null and content is null)",
             name="lifecycle",
         ),
     )
@@ -137,6 +144,9 @@ class ConversationMessage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     content: Mapped[str | None] = mapped_column(sa.Text)
     input_tokens: Mapped[int | None]
     output_tokens: Mapped[int | None]
+    # Slice 6H: the pending HITL question/type while status = awaiting_input.
+    # Null otherwise.
+    interrupt_payload: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class MessageSource(UUIDPrimaryKeyMixin, Base):
