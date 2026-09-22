@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import structlog
@@ -138,6 +138,74 @@ class QueryService:
                 resolver=self.resolver,
             ),
         )
+
+    async def handle_stream(
+        self,
+        actor: User,
+        workspace_id: uuid.UUID,
+        query: str,
+        *,
+        limit: int | None = None,
+        semantic_min_score: float | None = None,
+        mode: SearchMode = SearchMode.HYBRID,
+        document_id: uuid.UUID | None = None,
+        document_ids: list[uuid.UUID] | None = None,
+        context_loader: QueryContextLoader | None = None,
+        conversation_id: uuid.UUID | None = None,
+    ) -> AsyncIterator[str | QueryOutcome]:
+        """Like ``handle``, but yield the answer as it is written.
+
+        Yields token deltas (``str``) followed by exactly one ``QueryOutcome`` -
+        the same value ``handle`` would have returned outright. Only the graph
+        path streams; without a supervisor and answerer configured there is no
+        model call to stream tokens from, so the legacy pipeline runs exactly as
+        ``handle`` does and its single completed outcome is the only item
+        yielded.
+        """
+        if not self.settings.agent_enabled or self.supervisor is None or self.answers is None:
+            yield await self._handle_legacy(
+                actor,
+                workspace_id,
+                query,
+                limit=limit,
+                semantic_min_score=semantic_min_score,
+                mode=mode,
+                document_id=document_id,
+                document_ids=document_ids,
+                context_loader=context_loader,
+            )
+            return
+
+        from app.ai.agent import Context, run_workflow_stream
+
+        context = QueryExecutionContext(
+            document_ids=tuple(document_ids) if document_ids is not None else None
+        )
+        if context_loader is not None:
+            context = await context_loader()
+            document_id = None
+
+        async for item in run_workflow_stream(
+            query,
+            context,
+            thread_id=str(conversation_id) if conversation_id is not None else None,
+            context=Context(
+                actor=actor,
+                workspace_id=workspace_id,
+                search=self.search,
+                answers=self.answers,
+                supervisor=self.supervisor,
+                settings=self.settings,
+                document_ids=context.document_ids,
+                unavailable_documents=context.unavailable_documents,
+                document_id=document_id,
+                limit=limit,
+                semantic_min_score=semantic_min_score,
+                mode=mode,
+                resolver=self.resolver,
+            ),
+        ):
+            yield item
 
     async def _handle_legacy(
         self,

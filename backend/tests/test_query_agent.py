@@ -432,6 +432,52 @@ async def test_system_prompt_leak_is_rejected() -> None:
     assert result.outcome.message == prompts.UNSAFE_OUTPUT_MESSAGE
 
 
+# -- streaming ---------------------------------------------------------------
+
+
+async def test_handle_stream_yields_tokens_then_the_outcome_handle_would_return() -> None:
+    search = RecordingSearch((hit(),))
+    model = FakeChatModel(reply="Five days may be carried over [1].")
+    service = QueryService(
+        cast(SearchService, search),
+        answers=CitedAnswerGenerator(model),
+        supervisor=cast(Runnable[Any, Any], OfflineSupervisor()),
+        settings=settings(),
+    )
+
+    items = [
+        item
+        async for item in service.handle_stream(
+            actor(), WORKSPACE_ID, "What is the carry-over limit?", limit=4
+        )
+    ]
+
+    *tokens, outcome = items
+    assert tokens and all(isinstance(token, str) for token in tokens)
+    assert len(tokens) > 1  # arrived as more than one chunk
+    assert isinstance(outcome, QueryOutcome)
+    assert outcome.answer is not None
+    assert outcome.answer.text == "Five days may be carried over [1]."
+    assert [citation.marker for citation in outcome.answer.citations] == [1]
+
+
+async def test_handle_stream_without_retrieval_yields_no_tokens() -> None:
+    """A declined turn never reaches generation, so there is nothing to stream."""
+    search = RecordingSearch((hit(),))
+    service = QueryService(
+        cast(SearchService, search),
+        answers=CitedAnswerGenerator(FakeChatModel()),
+        supervisor=cast(Runnable[Any, Any], OfflineSupervisor()),
+        settings=settings(),
+    )
+
+    items = [item async for item in service.handle_stream(actor(), WORKSPACE_ID, "hello", limit=4)]
+
+    assert len(items) == 1
+    assert isinstance(items[0], QueryOutcome)
+    assert items[0].decision is QueryDecision.ANSWER_DIRECTLY
+
+
 def test_graph_state_contains_no_authorization_material() -> None:
     from app.ai.agent.agent_manager import State
 

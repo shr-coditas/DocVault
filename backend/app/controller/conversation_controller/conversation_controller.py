@@ -1,4 +1,8 @@
+import json
 import uuid
+from collections.abc import AsyncIterator
+
+import structlog
 
 from app.controller.conversation_controller.dto.conversation_dto import (
     ConversationCreate,
@@ -20,6 +24,8 @@ from app.services.conversation_service import (
     MessageRecord,
     MessageSubmission,
 )
+
+logger = structlog.stdlib.get_logger("docvault.conversation")
 
 
 def _conversation_out(record: ConversationRecord) -> ConversationOut:
@@ -178,3 +184,38 @@ async def submit_message(
 ) -> ConversationMessageSubmissionOut:
     submission = await service.submit_message(user, workspace_id, conversation_id, data)
     return _submission_out(submission)
+
+
+async def submit_message_stream(
+    workspace_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    data: ConversationMessageCreate,
+    user: User,
+    service: ConversationService,
+) -> AsyncIterator[str]:
+    """Server-Sent Events: a ``token`` event per delta, then one ``done`` event
+    carrying the completed exchange, or one ``error`` event.
+
+    The caller (the router) must confirm the conversation exists *before*
+    opening the streaming response - by the time this generator raises, the
+    200 and SSE headers are already on the wire, so a failure here can only
+    be reported as an in-band ``error`` event, never a different status code.
+    """
+    try:
+        async for item in service.submit_message_stream(user, workspace_id, conversation_id, data):
+            if isinstance(item, str):
+                yield f"event: token\ndata: {json.dumps(item)}\n\n"
+            else:
+                submission = _submission_out(item)
+                yield f"event: done\ndata: {submission.model_dump_json()}\n\n"
+    except Exception as exc:
+        logger.error(
+            "conversation_stream_failed",
+            conversation_id=str(conversation_id),
+            actor_id=str(user.id),
+            failure_type=type(exc).__name__,
+        )
+        yield (
+            "event: error\n"
+            f"data: {json.dumps('The answer could not be completed. Please try again.')}\n\n"
+        )

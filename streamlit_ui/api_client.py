@@ -9,7 +9,9 @@ Rotations are handed to `session.remember` so the persisted session keeps
 pointing at the live token rather than the revoked one.
 """
 
+import json
 import os
+from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any
 
@@ -438,6 +440,64 @@ def submit_conversation_message(
         json={"content": content},
         timeout=90.0,
     ).json()
+
+
+def _iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str, str]]:
+    """Parse a minimal Server-Sent Events stream: ``event:``/``data:`` pairs
+    separated by a blank line, exactly what the backend writes."""
+    event = "message"
+    data_lines: list[str] = []
+    for line in lines:
+        if line == "":
+            if data_lines:
+                yield event, "\n".join(data_lines)
+            event, data_lines = "message", []
+            continue
+        if line.startswith("event:"):
+            event = line[len("event:") :].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[len("data:") :].strip())
+    if data_lines:
+        yield event, "\n".join(data_lines)
+
+
+def stream_conversation_message(
+    workspace_id: str,
+    conversation_id: str,
+    content: str,
+) -> Iterator[tuple[str, Any]]:
+    """Submit one conversation exchange, yielding it as it is generated.
+
+    Yields ``("token", str)`` for each delta, then exactly one
+    ``("done", dict)`` with the same shape ``submit_conversation_message``
+    returns, or ``("error", str)`` if the turn could not be completed. Unlike
+    every other call in this module, a 401 here is not silently refreshed and
+    retried - the stream has already started, so the caller sees an
+    ``ApiError`` and the next question naturally goes through the normal
+    refresh-and-retry path.
+    """
+    try:
+        with httpx.stream(
+            "POST",
+            f"{base_url()}/workspaces/{workspace_id}/conversations/{conversation_id}/messages/stream",
+            json={"content": content},
+            headers=_headers(),
+            timeout=90.0,
+        ) as resp:
+            if resp.status_code >= 400:
+                resp.read()
+                raise ApiError(resp.status_code, _detail_of(resp))
+            for event, data in _iter_sse_events(resp.iter_lines()):
+                if event == "token":
+                    yield "token", json.loads(data)
+                elif event == "done":
+                    yield "done", json.loads(data)
+                elif event == "error":
+                    yield "error", json.loads(data)
+    except httpx.TimeoutException as exc:
+        raise ApiError(504, "The conversation request timed out.") from exc
+    except httpx.HTTPError as exc:
+        raise ApiError(503, "DocVault is temporarily unavailable.") from exc
 
 
 # --- sharing ------------------------------------------------------------

@@ -5,7 +5,7 @@ services:
       target: api
     command: sh -c "alembic upgrade head && python -Xfrozen_modules=off -m debugpy --listen 0.0.0.0:5678 -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
     ports:
-      - "8080:8000"
+      - "8080:8000" 
       - "127.0.0.1:5678:5678"
     volumes:
       - ./backend:/app
@@ -86,7 +86,7 @@ services:
       MINIO_ROOT_USER: docvault
       MINIO_ROOT_PASSWORD: docvault123
     ports:
-      - "9000:9000"
+      - "9000:9000" #
       - "9001:9001"   # web console
     volumes:
       - minio_data:/data

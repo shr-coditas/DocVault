@@ -9,6 +9,7 @@ from typing import Any, NotRequired, TypedDict
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 from langsmith import traceable
 
@@ -22,6 +23,7 @@ from app.services.ai_types import (
     ContextResolution,
     ConversationTurn,
     DocumentBrief,
+    DraftAttempt,
     GeneratedAnswer,
     GuardrailOutcome,
     OutputVerdict,
@@ -101,6 +103,7 @@ class State(TypedDict):
     context_resolution: NotRequired[ContextResolution]
     outcome: NotRequired[QueryOutcome]
 
+
 @traceable(name="guard", tags={"node": "guard", "graph": "docvault_query"})
 async def guard(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     question = state["question"]
@@ -144,6 +147,7 @@ async def classify(state: State, runtime: Runtime[Context]) -> dict[str, object]
         }
     return {**update, "next_step": "rephrase"}
 
+
 @traceable(name="rephrase", tags={"node": "rephrase", "graph": "docvault_query"})
 async def rephrase(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     history = state["history"]
@@ -185,7 +189,14 @@ async def rephrase(state: State, runtime: Runtime[Context]) -> dict[str, object]
     }
 
 
-@traceable(name="supervisor", tags={"node": "supervisor", "graph": "docvault_query", "llm_model_used": "gemini-3.1-flash-lite"})
+@traceable(
+    name="supervisor",
+    tags={
+        "node": "supervisor",
+        "graph": "docvault_query",
+        "llm_model_used": "gemini-3.1-flash-lite",
+    },
+)
 async def supervisor(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     """Use complete selected-document summaries only as a weak scope hint."""
     context = runtime.context
@@ -231,6 +242,7 @@ async def supervisor(state: State, runtime: Runtime[Context]) -> dict[str, objec
         "next_step": "respond" if result.in_scope else "out_of_scope",
     }
 
+
 @traceable(name="out_of_scope", tags={"node": "out_of_scope", "graph": "docvault_query"})
 async def out_of_scope(state: State, runtime: Runtime[Context]) -> dict[str, object]:
     del runtime
@@ -239,6 +251,7 @@ async def out_of_scope(state: State, runtime: Runtime[Context]) -> dict[str, obj
         "reason": state["reason"],
         "message": prompts.DECLINE_MESSAGE,
     }
+
 
 @traceable(name="respond", tags={"node": "respond", "graph": "docvault_query"})
 async def respond(state: State, runtime: Runtime[Context]) -> dict[str, object]:
@@ -280,7 +293,18 @@ async def respond(state: State, runtime: Runtime[Context]) -> dict[str, object]:
             message = prompts.NO_SOURCES_MESSAGE
         else:
             generation_attempts = 1
-            attempt = await context.answers.draft(state["question"], hits)
+            # Emitted on the graph's "custom" stream channel - a no-op unless
+            # the caller is consuming graph.astream(stream_mode="custom"), so
+            # a plain ainvoke() (tests, scripts, the non-streaming API) never
+            # notices this. See run_workflow_stream for the consuming side.
+            writer = get_stream_writer()
+            attempt: DraftAttempt | None = None
+            async for event in context.answers.draft_stream(state["question"], hits):
+                if isinstance(event, str):
+                    writer({"type": "token", "text": event})
+                else:
+                    attempt = event
+            assert attempt is not None
             selected_sources = attempt.selected_sources
             if attempt.draft is None:
                 message = prompts.GENERATION_UNAVAILABLE_MESSAGE

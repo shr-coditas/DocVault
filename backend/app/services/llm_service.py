@@ -25,6 +25,7 @@ Two things this module owns that a caller must not be able to get wrong:
 """
 
 import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Protocol
@@ -57,12 +58,32 @@ class Completion:
     output_tokens: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CompletionChunk:
+    """One piece of a streamed response.
+
+    Token-level deltas arrive with ``text`` set and ``done`` false. The provider
+    reports usage only once the generation is complete, so the final chunk
+    carries an empty ``text`` with ``done`` true and whatever ``model``/token
+    counts the provider gave back - the same fields ``Completion`` carries for
+    the non-streaming call, just delivered one call later.
+    """
+
+    text: str
+    done: bool = False
+    model: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
 class ChatModel(Protocol):
     """The generation contract shared by real and offline model adapters."""
 
     model_name: str
 
     async def complete(self, system: str, user: str) -> Completion: ...
+
+    def stream(self, system: str, user: str) -> AsyncIterator[CompletionChunk]: ...
 
 
 class LangChainChatModel:
@@ -118,6 +139,43 @@ class LangChainChatModel:
             # of content blocks; str() keeps one shape reaching the caller
             # response.content if isinstance(response.content, str) else str(response.content)
             text=response.text,
+            model=self.model_name,
+            input_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"),
+        )
+
+    async def stream(self, system: str, user: str) -> AsyncIterator[CompletionChunk]:
+        """Yield token deltas as the provider sends them, then one usage chunk.
+
+        Chunks are summed with ``+`` (LangChain message chunks implement this)
+        rather than concatenating text, because usage metadata lives on the
+        summed chunk, not on any individual delta - most providers only attach
+        it to the last one. The same timeout that guards ``complete`` wraps the
+        whole stream here, so a provider that stalls mid-stream still bounds the
+        caller's wait instead of hanging until the connection drops on its own.
+        """
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        full: Any | None = None
+        try:
+            async with asyncio.timeout(self.settings.llm_timeout_seconds):
+                async for chunk in self._client().astream(
+                    [SystemMessage(content=system), HumanMessage(content=user)]
+                ):
+                    full = chunk if full is None else full + chunk
+                    if chunk.text:
+                        yield CompletionChunk(text=chunk.text)
+        except TimeoutError as exc:
+            raise LLMUnavailableError(
+                f"the model did not respond within {self.settings.llm_timeout_seconds}s"
+            ) from exc
+        except Exception as exc:
+            raise LLMUnavailableError(f"{type(exc).__name__} from the model provider") from exc
+
+        usage = getattr(full, "usage_metadata", None) or {} if full is not None else {}
+        yield CompletionChunk(
+            text="",
+            done=True,
             model=self.model_name,
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),

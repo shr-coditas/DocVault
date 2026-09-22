@@ -2,6 +2,7 @@
 
 import os
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 import psycopg
@@ -63,6 +64,26 @@ def _langfuse_callbacks() -> list[Any]:
     return [CallbackHandler()]
 
 
+def _run_config(user_question: str, context: Context, resolved_thread_id: str) -> dict[str, Any]:
+    return {
+        "recursion_limit": context.settings.agent_max_steps,
+        "tags": ["docvault_query"],
+        "metadata": {"workspace_id": str(context.workspace_id)},
+        "run_name": f"docvault_query_{context.workspace_id}_{user_question[:20]}",
+        "callbacks": _langfuse_callbacks(),
+        "configurable": {"thread_id": resolved_thread_id},
+    }
+
+
+def _run_inputs(user_question: str, execution: QueryExecutionContext) -> dict[str, Any]:
+    return {
+        "question": user_question,
+        "history": execution.history,
+        "document_summaries": execution.document_summaries,
+        "summaries_complete": execution.summaries_complete,
+    }
+
+
 async def run_workflow(
     user_question: str,
     execution: QueryExecutionContext,
@@ -81,20 +102,8 @@ async def run_workflow(
     remember across, so a throwaway id is the correct scope.
     """
     resolved_thread_id = thread_id or str(uuid.uuid4())
-    config={
-    "recursion_limit": context.settings.agent_max_steps,
-    "tags": ["docvault_query"],
-    "metadata": {"workspace_id": str(context.workspace_id)},
-    "run_name": f"docvault_query_{context.workspace_id}_{user_question[:20]}",
-    "callbacks": _langfuse_callbacks(),
-    "configurable": {"thread_id": resolved_thread_id},
-    }
-    inputs = {
-        "question": user_question,
-        "history": execution.history,
-        "document_summaries": execution.document_summaries,
-        "summaries_complete": execution.summaries_complete,
-    }
+    config = _run_config(user_question, context, resolved_thread_id)
+    inputs = _run_inputs(user_question, execution)
     graph = get_graph()
     try:
         state = await graph.ainvoke(inputs, context=context, config=config)
@@ -114,3 +123,44 @@ async def run_workflow(
         state = await graph.ainvoke(retry_input, context=context, config=config)
     outcome: QueryOutcome = state["outcome"]
     return outcome
+
+
+async def run_workflow_stream(
+    user_question: str,
+    execution: QueryExecutionContext,
+    context: Context,
+    *,
+    thread_id: str | None = None,
+) -> AsyncIterator[str | QueryOutcome]:
+    """Like ``run_workflow``, but yield the answer as it is written.
+
+    Yields token deltas (``str``) written by the ``respond`` node's
+    ``get_stream_writer()`` calls, in order, then exactly one ``QueryOutcome``
+    as the last item - the same value ``run_workflow`` would have returned
+    outright. Guard/classify/rephrase/supervisor still run to completion
+    before the first token can appear; only the generation step inside
+    ``respond`` streams.
+
+    No transient-error retry here, unlike ``run_workflow``: a retry after a
+    partial stream would either re-emit tokens the caller already forwarded to
+    a client or silently swallow them, and neither is a safe default for a
+    fault this method cannot see into. A transient failure surfaces to the
+    caller as an exception instead.
+    """
+    resolved_thread_id = thread_id or str(uuid.uuid4())
+    config = _run_config(user_question, context, resolved_thread_id)
+    inputs = _run_inputs(user_question, execution)
+    graph = get_graph()
+    final_state: dict[str, Any] | None = None
+    async for mode, payload in graph.astream(
+        inputs, context=context, config=config, stream_mode=["custom", "values"]
+    ):
+        if mode == "custom" and isinstance(payload, dict):
+            text = payload.get("text")
+            if text:
+                yield text
+        elif mode == "values":
+            final_state = payload
+    if final_state is None or "outcome" not in final_state:
+        raise RuntimeError("the graph stream ended without a final outcome")
+    yield final_state["outcome"]

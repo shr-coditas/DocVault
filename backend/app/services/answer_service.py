@@ -24,7 +24,7 @@ just multiply cost.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 
 import structlog
 
@@ -105,6 +105,65 @@ class CitedAnswerGenerator:
                 model=completion.model,
                 input_tokens=completion.input_tokens,
                 output_tokens=completion.output_tokens,
+            ),
+            selected_sources=sources,
+        )
+
+    async def draft_stream(
+        self,
+        question: str,
+        hits: Sequence[SearchHit],
+        *,
+        guidance: str | None = None,
+    ) -> AsyncIterator[str | DraftAttempt]:
+        """Same contract as ``draft``, delivered as it is written.
+
+        Yields token deltas (``str``) as the model streams them, then exactly
+        one ``DraftAttempt`` as the last item - the same value ``draft`` would
+        have returned outright. Callers that don't care about the deltas can
+        drop every ``str`` item and keep only the final ``DraftAttempt``, which
+        keeps this a strict superset of ``draft`` rather than a second contract.
+        """
+        sources = tuple(self.select_sources(hits, question))
+        if not sources:
+            yield DraftAttempt(None, failure=GenerationFailure.NO_SOURCES)
+            return
+
+        system = prompts.SYSTEM_PROMPT
+        user = prompts.build_user_prompt(question, sources, guidance)
+
+        parts: list[str] = []
+        model_name = self.model.model_name
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        try:
+            async for chunk in self.model.stream(system, user):
+                if chunk.text:
+                    parts.append(chunk.text)
+                    yield chunk.text
+                if chunk.done:
+                    model_name = chunk.model or model_name
+                    input_tokens = chunk.input_tokens
+                    output_tokens = chunk.output_tokens
+        except LLMUnavailableError as exc:
+            logger.warning(
+                "generation_unavailable",
+                failure_type=type(exc).__name__,
+                sources=len(sources),
+            )
+            yield DraftAttempt(
+                None,
+                selected_sources=sources,
+                failure=GenerationFailure.PROVIDER_UNAVAILABLE,
+            )
+            return
+
+        yield DraftAttempt(
+            AnswerDraft(
+                text="".join(parts).strip(),
+                model=model_name,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
             ),
             selected_sources=sources,
         )

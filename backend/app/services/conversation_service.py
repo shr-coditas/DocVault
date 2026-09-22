@@ -4,6 +4,7 @@ import base64
 import binascii
 import json
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -342,6 +343,84 @@ class ConversationService:
             )
             raise
 
+        return await self._persist_turn(actor_id, workspace_id, conversation_id, data, final)
+
+    async def submit_message_stream(
+        self,
+        actor: User,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        data: ConversationMessageCreate,
+    ) -> AsyncIterator[str | MessageSubmission]:
+        """Like ``submit_message``, but yield the answer as it is written.
+
+        Yields token deltas (``str``) as the graph streams them, then exactly
+        one ``MessageSubmission`` once the turn is generated *and* persisted -
+        the same value ``submit_message`` would have returned outright.
+        Persistence only starts after the last token, unchanged from the
+        synchronous path: a client that disconnects mid-stream leaves nothing
+        half-written.
+        """
+        if self.query is None:
+            raise RuntimeError("conversation query service is not configured")
+
+        actor_id = actor.id
+        conversation = await self.repository.get_owned(
+            conversation_id,
+            workspace_id=workspace_id,
+            creator_id=actor_id,
+        )
+        if conversation is None:
+            await self.session.rollback()
+            raise NotFoundError("conversation not found")
+        before_sequence = await self.repository.next_sequence(conversation_id)
+
+        outcome: QueryOutcome | None = None
+        try:
+
+            async def load_context() -> QueryExecutionContext:
+                return await self._query_context(
+                    actor_id,
+                    workspace_id,
+                    conversation_id,
+                    before_sequence=before_sequence,
+                )
+
+            async for item in self.query.handle_stream(
+                actor,
+                workspace_id,
+                data.content,
+                context_loader=load_context,
+                conversation_id=conversation_id,
+            ):
+                if isinstance(item, str):
+                    yield item
+                else:
+                    outcome = item
+            assert outcome is not None
+            final = self._final_from_outcome(outcome)
+            await self.session.rollback()
+        except Exception as exc:
+            await self.session.rollback()
+            logger.error(
+                "conversation_turn_execution_failed",
+                conversation_id=str(conversation_id),
+                actor_id=str(actor_id),
+                failure_type=type(exc).__name__,
+                message_chars=len(data.content),
+            )
+            raise
+
+        yield await self._persist_turn(actor_id, workspace_id, conversation_id, data, final)
+
+    async def _persist_turn(
+        self,
+        actor_id: uuid.UUID,
+        workspace_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        data: ConversationMessageCreate,
+        final: _FinalTurn,
+    ) -> MessageSubmission:
         conversation = await self.repository.get_owned_for_update(
             conversation_id,
             workspace_id=workspace_id,

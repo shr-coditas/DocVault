@@ -8,7 +8,7 @@ model, and a real embedding provider would make those assertions approximate.
 import json
 import math
 import zlib
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from app.ai.agent.llm_response_dto import ScopeDecision
@@ -18,7 +18,7 @@ from app.services.ai_types import (
     ConversationTurn,
 )
 from app.services.contextual_query_service import ResolverUnavailableError
-from app.services.llm_service import Completion, LLMUnavailableError
+from app.services.llm_service import Completion, CompletionChunk, LLMUnavailableError
 
 DIMENSIONS = 384
 
@@ -141,6 +141,19 @@ class FakeChatModel:
             output_tokens=7,
         )
 
+    async def stream(self, system: str, user: str) -> AsyncIterator[CompletionChunk]:
+        """Splits the scripted reply on word boundaries so a test can assert
+        it arrived as more than one chunk, not just that the full text matched."""
+        self.prompts.append((system, user))
+        reply = self.replies[min(len(self.prompts) - 1, len(self.replies) - 1)]
+        words = reply.split(" ")
+        for index, word in enumerate(words):
+            text = word if index == len(words) - 1 else f"{word} "
+            yield CompletionChunk(text=text)
+        yield CompletionChunk(
+            text="", done=True, model=self.model_name, input_tokens=11, output_tokens=7
+        )
+
 
 class UnavailableChatModel:
     """Every call fails, to exercise the degrade-to-sources path.
@@ -159,6 +172,11 @@ class UnavailableChatModel:
     async def complete(self, system: str, user: str) -> Completion:
         self.calls += 1
         raise LLMUnavailableError(self.message)
+
+    async def stream(self, system: str, user: str) -> AsyncIterator[CompletionChunk]:
+        self.calls += 1
+        raise LLMUnavailableError(self.message)
+        yield CompletionChunk(text="")  # pragma: no cover - unreachable; keeps this a generator
 
 
 class FakeContextualResolver:

@@ -124,3 +124,42 @@ async def test_a_successful_answer_carries_the_model_and_its_token_counts() -> N
     assert (answer.input_tokens, answer.output_tokens) == (11, 7)
     assert [citation.marker for citation in answer.citations] == [1]
     assert [source.document_title for source in attempt.selected_sources] == ["a.txt"]
+
+
+# -- streaming ---------------------------------------------------------------
+
+
+async def test_draft_stream_yields_deltas_then_the_completed_draft() -> None:
+    service = CitedAnswerGenerator(FakeChatModel(reply="Grounded [1] answer."))
+
+    events = [event async for event in service.draft_stream("what is the policy?", [hit("a")])]
+
+    *deltas, final = events
+    assert all(isinstance(delta, str) for delta in deltas)
+    assert len(deltas) > 1  # arrived as more than one chunk, not one big write
+    assert "".join(deltas) == "Grounded [1] answer."
+    assert final.draft is not None
+    assert final.draft.text == "Grounded [1] answer."
+    assert (final.draft.input_tokens, final.draft.output_tokens) == (11, 7)
+    assert [source.document_title for source in final.selected_sources] == ["a.txt"]
+
+
+async def test_draft_stream_with_no_sources_yields_only_the_failure() -> None:
+    service = CitedAnswerGenerator(FakeChatModel())
+
+    events = [event async for event in service.draft_stream("anything?", [])]
+
+    assert len(events) == 1
+    assert events[0].draft is None
+    assert events[0].failure == "no_sources"
+
+
+async def test_draft_stream_provider_failure_yields_no_partial_text() -> None:
+    service = CitedAnswerGenerator(UnavailableChatModel())
+
+    events = [event async for event in service.draft_stream("what is the policy?", [hit("a")])]
+
+    assert len(events) == 1
+    assert events[0].draft is None
+    assert events[0].failure == "provider_unavailable"
+    assert len(events[0].selected_sources) == 1

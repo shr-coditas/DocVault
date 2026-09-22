@@ -2,6 +2,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
+from fastapi.responses import StreamingResponse
 
 from app.controller.conversation_controller import conversation_controller
 from app.controller.conversation_controller.dto.conversation_dto import (
@@ -134,4 +135,34 @@ async def submit_message(
         data,
         user,
         service,
+    )
+
+
+@router.post("/{conversation_id}/messages/stream")
+async def submit_message_stream(
+    workspace_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    data: ConversationMessageCreate,
+    user: CanReadDocuments,
+    service: SubmissionServiceDep,
+) -> StreamingResponse:
+    """Stream the answer as Server-Sent Events, then persist the same exchange
+    ``/messages`` returns synchronously.
+
+    Ownership is checked here, before the response starts, so a missing or
+    foreign conversation is still a normal 404 - once the SSE body starts
+    streaming the status code is already committed, and any failure past that
+    point can only be reported as an in-band ``error`` event.
+    """
+    await service.get_owned(user, workspace_id, conversation_id)
+    return StreamingResponse(
+        conversation_controller.submit_message_stream(
+            workspace_id,
+            conversation_id,
+            data,
+            user,
+            service,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

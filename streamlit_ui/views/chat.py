@@ -312,6 +312,7 @@ question = st.chat_input(
 )
 if question:
     conversation_id = active_id
+    outcome: dict[str, Any] = {}
     try:
         if conversation_id is None:
             created = api.create_conversation(
@@ -321,13 +322,27 @@ if question:
             )
             conversation_id = str(created["id"])
             chat_state.activate_conversation(conversation_id)
-        with st.spinner("Searching and preparing the answer…"):
-            api.submit_conversation_message(
-                workspace_id,
-                conversation_id,
-                question,
-            )
+
+        with st.chat_message("user"):
+            st.markdown(question)
+
+        def _tokens() -> Any:
+            for event, payload in api.stream_conversation_message(
+                workspace_id, conversation_id, question
+            ):
+                if event == "token":
+                    yield payload
+                elif event == "done":
+                    outcome["submission"] = payload
+                elif event == "error":
+                    outcome["error"] = payload
+
+        with st.chat_message("assistant"):
+            st.write_stream(_tokens())
     except api.ApiError as exc:
         st.error(f"I could not submit that message: {exc.detail}")
     else:
-        st.rerun()
+        if "error" in outcome:
+            st.error(outcome["error"])
+        else:
+            st.rerun()
