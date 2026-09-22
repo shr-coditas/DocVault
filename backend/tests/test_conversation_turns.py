@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.ai import prompts
+from app.ai.agent.checkpointer import checkpointer_lifespan
 from app.ai.agent.llm_response_dto import ScopeVerdict
 from app.config import Settings, get_settings
 from app.db.base import Base
@@ -24,9 +25,9 @@ from app.dependencies import (
     get_supervisor,
 )
 from app.main import create_app
-from app.models.conversation import ConversationMessage, MessageKind
+from app.models.conversation import ConversationMessage, MessageKind, MessageStatus
 from app.repository.document_repository import DocumentRepository
-from app.services.conversation_service import REDACTED_ANSWER_MESSAGE
+from app.services.conversation_service import REDACTED_ANSWER_MESSAGE, SUPERSEDED_MESSAGE
 from app.services.indexing_service import IndexingService
 from app.services.storage_service import StorageService
 from app.services.summary_service import DocumentSummaryService
@@ -100,7 +101,19 @@ async def env(postgres_url: str, test_storage: StorageService) -> AsyncIterator[
     # the chat model is, so these tests drive the real loop with no network.
     app.dependency_overrides[get_supervisor] = lambda: supervisor
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    # ASGITransport does not run FastAPI's own `lifespan` (the real app's
+    # startup/shutdown), unlike a real deployment - so it never opens the
+    # LangGraph checkpointer `app.main.lifespan` sets up. Without one,
+    # Command(resume=...) fails outright ("Cannot use Command(resume=...)
+    # without checkpointer"), even though a single ainvoke() that only pauses
+    # does not need one. Opened directly here, the same way
+    # test_graph_checkpointing.py does it, since the checkpointer is process-
+    # global state (`app/ai/agent/checkpointer.py`) that does not care how a
+    # request reached it.
+    async with (
+        checkpointer_lifespan(postgres_url),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         owner = await signup(client, "turn-owner@example.com")
         viewer = await signup(client, "turn-viewer@example.com")
         workspace_id = await create_workspace(client, owner, "Turn workspace")
@@ -183,6 +196,20 @@ async def _submit(
     return await env.client.post(
         f"{env.conversations_url}/{conversation_id}/messages",
         json={"content": content},
+        headers=headers or env.owner,
+    )
+
+
+async def _resume(
+    env: Env,
+    conversation_id: str,
+    *,
+    answer: str,
+    headers: dict[str, str] | None = None,
+):
+    return await env.client.post(
+        f"{env.conversations_url}/{conversation_id}/messages/resume",
+        json={"answer": answer},
         headers=headers or env.owner,
     )
 
@@ -543,3 +570,100 @@ async def test_a_resolver_rewrite_cannot_widen_an_immutable_selected_scope(env: 
     assert sources
     assert {source["document_id"] for source in sources} == {alpha_id}
     assert beta_id not in {source["document_id"] for source in sources}
+
+
+async def test_borderline_verdict_pauses_for_confirmation(env: Env) -> None:
+    document_id = await _seed_document(env, "borderline")
+    conversation_id = await _create_conversation(env, document_ids=[document_id])
+    supervisor = OfflineSupervisor(verdict=ScopeVerdict.BORDERLINE)
+    env.app.dependency_overrides[get_supervisor] = lambda: supervisor
+
+    response = await _submit(env, conversation_id, content="borderline question")
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert [message["status"] for message in body["messages"]] == ["complete", "awaiting_input"]
+    assistant = body["messages"][1]
+    assert assistant["kind"] is None
+    assert assistant["content"] is None
+    assert assistant["interrupt"]["type"] == "scope_confirmation"
+
+
+async def test_resume_yes_completes_the_paused_turn(env: Env) -> None:
+    document_id = await _seed_document(env, "borderline")
+    conversation_id = await _create_conversation(env, document_ids=[document_id])
+    env.app.dependency_overrides[get_supervisor] = lambda: OfflineSupervisor(
+        verdict=ScopeVerdict.BORDERLINE
+    )
+    paused = await _submit(env, conversation_id, content="borderline question")
+    assert paused.status_code == 201, paused.text
+
+    response = await _resume(env, conversation_id, answer="yes")
+
+    assert response.status_code == 200, response.text
+    assistant = response.json()["messages"][0]
+    assert assistant["status"] == "complete"
+    assert assistant["kind"] == "answer"
+    assert assistant["interrupt"] is None
+    async with env.session_factory() as session:
+        statuses = (
+            (
+                await session.execute(
+                    select(ConversationMessage.status)
+                    .where(ConversationMessage.conversation_id == uuid.UUID(conversation_id))
+                    .order_by(ConversationMessage.sequence)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert list(statuses) == [MessageStatus.COMPLETE, MessageStatus.COMPLETE]
+
+
+async def test_resume_no_declines_the_paused_turn(env: Env) -> None:
+    document_id = await _seed_document(env, "borderline")
+    conversation_id = await _create_conversation(env, document_ids=[document_id])
+    env.app.dependency_overrides[get_supervisor] = lambda: OfflineSupervisor(
+        verdict=ScopeVerdict.BORDERLINE
+    )
+    assert (await _submit(env, conversation_id, content="borderline question")).status_code == 201
+
+    response = await _resume(env, conversation_id, answer="no")
+
+    assert response.status_code == 200, response.text
+    assistant = response.json()["messages"][0]
+    assert assistant["status"] == "complete"
+    assert assistant["kind"] == "decline"
+    assert assistant["content"] == prompts.DECLINE_MESSAGE
+
+
+async def test_a_new_message_supersedes_a_pending_confirmation(env: Env) -> None:
+    document_id = await _seed_document(env, "borderline")
+    conversation_id = await _create_conversation(env, document_ids=[document_id])
+    env.app.dependency_overrides[get_supervisor] = lambda: OfflineSupervisor(
+        verdict=ScopeVerdict.BORDERLINE
+    )
+    first = await _submit(env, conversation_id, content="borderline question")
+    assert first.status_code == 201
+    pending_id = first.json()["messages"][1]["id"]
+
+    second = await _submit(env, conversation_id, content="another borderline question")
+    assert second.status_code == 201
+
+    async with env.session_factory() as session:
+        superseded = await session.get(ConversationMessage, uuid.UUID(pending_id))
+        await session.refresh(superseded)
+    assert superseded.status == MessageStatus.FAILED
+    assert superseded.kind == MessageKind.ERROR
+    assert superseded.content == SUPERSEDED_MESSAGE
+    # The new turn ran independently and paused again on the same scripted
+    # supervisor, rather than the stale row just being silently overwritten.
+    assert second.json()["messages"][1]["status"] == "awaiting_input"
+
+
+async def test_resume_without_a_pending_confirmation_is_a_409(env: Env) -> None:
+    conversation_id = await _create_conversation(env)
+
+    response = await _resume(env, conversation_id, answer="yes")
+
+    assert response.status_code == 409, response.text

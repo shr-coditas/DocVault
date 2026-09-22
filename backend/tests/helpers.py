@@ -12,6 +12,12 @@ from app.models.rbac import Permission, Role
 from app.utils.rbac_catalog import ROLE_PERMISSIONS
 
 POSTGRES_IMAGE = "pgvector/pgvector:pg17"
+# testcontainers-minio's own default, minio/minio:RELEASE.2022-12-02T19-19-22Z
+# (and minio/minio:latest), 404s on pull as of 2026-09-22 - MinIO's Docker Hub
+# free-tier access changed underneath the pinned tag. Chainguard's mirror is
+# the same minio binary, pullable anonymously, and already in use by this
+# machine's separate Langfuse stack.
+MINIO_IMAGE = "cgr.dev/chainguard/minio:latest"
 
 REGISTER = "/api/v1/auth/register"
 LOGIN = "/api/v1/auth/login"

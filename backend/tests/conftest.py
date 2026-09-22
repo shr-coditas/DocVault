@@ -32,7 +32,7 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.main import create_app
 from app.services.storage_service import StorageService
-from tests.helpers import POSTGRES_IMAGE, create_schema, sync_rbac_catalog
+from tests.helpers import MINIO_IMAGE, POSTGRES_IMAGE, create_schema, sync_rbac_catalog
 
 
 @pytest.fixture
@@ -57,7 +57,7 @@ def storage_settings() -> Iterator[Settings]:
     Lives here rather than in a test module so the suite starts one container,
     not one per module that happens to need object storage.
     """
-    with MinioContainer() as minio:
+    with MinioContainer(image=MINIO_IMAGE) as minio:
         cfg = minio.get_config()
         yield Settings(
             s3_endpoint_url=f"http://{cfg['endpoint']}",
