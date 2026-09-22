@@ -70,13 +70,58 @@ def _render_sources(message: dict[str, Any]) -> None:
                 _open_document(str(source["document_id"]))
 
 
-def _render_message(message: dict[str, Any]) -> None:
+def _submit_resume(workspace_id: str, conversation_id: str, answer: str) -> None:
+    outcome: dict[str, Any] = {}
+    try:
+
+        def _tokens() -> Any:
+            for event, payload in api.stream_resume_conversation_message(
+                workspace_id, conversation_id, answer
+            ):
+                if event == "token":
+                    yield payload
+                elif event in ("done", "interrupt"):
+                    outcome["submission"] = payload
+                elif event == "error":
+                    outcome["error"] = payload
+
+        with st.chat_message("assistant"):
+            st.write_stream(_tokens())
+    except api.ApiError as exc:
+        st.error(f"I could not submit that: {exc.detail}")
+        return
+    if "error" in outcome:
+        st.error(outcome["error"])
+    else:
+        st.rerun()
+
+
+def _render_interrupt(
+    message: dict[str, Any], workspace_id: str, conversation_id: str
+) -> None:
+    interrupt = message.get("interrupt") or {}
+    question = interrupt.get("question") or (
+        "This looks outside the conversation's document scope. Should I search anyway?"
+    )
+    st.info(question)
+    yes_col, no_col = st.columns(2)
+    if yes_col.button("Yes", key=f"resume-yes-{message['id']}", width="stretch"):
+        _submit_resume(workspace_id, conversation_id, "yes")
+    if no_col.button("No", key=f"resume-no-{message['id']}", width="stretch"):
+        _submit_resume(workspace_id, conversation_id, "no")
+
+
+def _render_message(
+    message: dict[str, Any], workspace_id: str, conversation_id: str
+) -> None:
     role = str(message["role"])
     with st.chat_message(role):
         content = message.get("content")
         status = message.get("status")
         kind = message.get("kind")
-        if status == "failed":
+        if status == "awaiting_input":
+            _render_interrupt(message, workspace_id, conversation_id)
+        elif status == "failed":
             st.error(content or "The answer could not be completed. Please try again.")
         elif kind in {"redacted", "scope_unavailable"}:
             st.warning(content or "This answer is no longer available.")
@@ -295,7 +340,7 @@ if conversation is None:
         can_ask = False
 
 for message in messages:
-    _render_message(message)
+    _render_message(message, workspace_id, str(active_id))
 
 if not messages and can_ask:
     st.caption(
@@ -332,7 +377,7 @@ if question:
             ):
                 if event == "token":
                     yield payload
-                elif event == "done":
+                elif event in ("done", "interrupt"):
                     outcome["submission"] = payload
                 elif event == "error":
                     outcome["error"] = payload

@@ -442,6 +442,20 @@ def submit_conversation_message(
     ).json()
 
 
+def resume_conversation_message(
+    workspace_id: str,
+    conversation_id: str,
+    answer: str,
+) -> dict[str, Any]:
+    """Answer a pending HITL scope-confirmation gate and finish the turn."""
+    return _conversation_request(
+        "POST",
+        f"/workspaces/{workspace_id}/conversations/{conversation_id}/messages/resume",
+        json={"answer": answer},
+        timeout=90.0,
+    ).json()
+
+
 def _iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str, str]]:
     """Parse a minimal Server-Sent Events stream: ``event:``/``data:`` pairs
     separated by a blank line, exactly what the backend writes."""
@@ -461,26 +475,21 @@ def _iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str, str]]:
         yield event, "\n".join(data_lines)
 
 
-def stream_conversation_message(
-    workspace_id: str,
-    conversation_id: str,
-    content: str,
+def _stream_conversation_events(
+    url: str, body: dict[str, Any]
 ) -> Iterator[tuple[str, Any]]:
-    """Submit one conversation exchange, yielding it as it is generated.
+    """Shared SSE reader for submit/resume: ``token``/``done``/``interrupt``/``error``.
 
-    Yields ``("token", str)`` for each delta, then exactly one
-    ``("done", dict)`` with the same shape ``submit_conversation_message``
-    returns, or ``("error", str)`` if the turn could not be completed. Unlike
-    every other call in this module, a 401 here is not silently refreshed and
-    retried - the stream has already started, so the caller sees an
-    ``ApiError`` and the next question naturally goes through the normal
-    refresh-and-retry path.
+    Unlike every other call in this module, a 401 here is not silently
+    refreshed and retried - the stream has already started, so the caller
+    sees an ``ApiError`` and the next request naturally goes through the
+    normal refresh-and-retry path.
     """
     try:
         with httpx.stream(
             "POST",
-            f"{base_url()}/workspaces/{workspace_id}/conversations/{conversation_id}/messages/stream",
-            json={"content": content},
+            url,
+            json=body,
             headers=_headers(),
             timeout=90.0,
         ) as resp:
@@ -488,16 +497,46 @@ def stream_conversation_message(
                 resp.read()
                 raise ApiError(resp.status_code, _detail_of(resp))
             for event, data in _iter_sse_events(resp.iter_lines()):
-                if event == "token":
-                    yield "token", json.loads(data)
-                elif event == "done":
-                    yield "done", json.loads(data)
-                elif event == "error":
-                    yield "error", json.loads(data)
+                if event in ("token", "done", "interrupt", "error"):
+                    yield event, json.loads(data)
     except httpx.TimeoutException as exc:
         raise ApiError(504, "The conversation request timed out.") from exc
     except httpx.HTTPError as exc:
         raise ApiError(503, "DocVault is temporarily unavailable.") from exc
+
+
+def stream_conversation_message(
+    workspace_id: str,
+    conversation_id: str,
+    content: str,
+) -> Iterator[tuple[str, Any]]:
+    """Submit one conversation exchange, yielding it as it is generated.
+
+    Yields ``("token", str)`` for each delta, then exactly one of
+    ``("done", dict)`` or ``("interrupt", dict)`` - both the same shape
+    ``submit_conversation_message`` returns, the latter meaning the turn
+    paused for scope confirmation - or ``("error", str)`` if the turn could
+    not be completed.
+    """
+    return _stream_conversation_events(
+        f"{base_url()}/workspaces/{workspace_id}/conversations/{conversation_id}/messages/stream",
+        {"content": content},
+    )
+
+
+def stream_resume_conversation_message(
+    workspace_id: str,
+    conversation_id: str,
+    answer: str,
+) -> Iterator[tuple[str, Any]]:
+    """Answer a pending HITL scope-confirmation gate, streaming the same way
+    ``stream_conversation_message`` does. A ``no`` answer (or a fresh pause)
+    yields no ``token`` events at all, only the terminal ``done``/``interrupt``.
+    """
+    return _stream_conversation_events(
+        f"{base_url()}/workspaces/{workspace_id}/conversations/{conversation_id}/messages/resume/stream",
+        {"answer": answer},
+    )
 
 
 # --- sharing ------------------------------------------------------------
