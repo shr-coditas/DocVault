@@ -32,7 +32,7 @@ from langchain_core.runnables import Runnable
 
 from app.ai.agent.agent_manager import Context, State
 from app.ai.agent.graph_manager import get_graph
-from app.ai.agent.llm_response_dto import ScopeDecision
+from app.ai.agent.llm_response_dto import ScopeDecision, ScopeVerdict
 from app.ai.agent.workflow_manager import create_decision_model
 from app.config import get_settings
 from app.db.session import async_session_factory, dispose_engine
@@ -54,7 +54,7 @@ class OfflineSupervisor:
     """Treat the selected scope as potentially relevant without a model call."""
 
     async def ainvoke(self, messages: list[Any], **kwargs: Any) -> ScopeDecision:
-        return ScopeDecision(in_scope=True, reason="offline_fail_open")
+        return ScopeDecision(verdict=ScopeVerdict.IN_SCOPE, reason="offline_fail_open")
 
 
 def _arguments() -> argparse.Namespace:

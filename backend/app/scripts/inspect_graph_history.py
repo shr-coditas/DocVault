@@ -36,7 +36,7 @@ from langgraph.types import StateSnapshot
 from app.ai.agent.agent_manager import Context
 from app.ai.agent.checkpointer import checkpointer_lifespan
 from app.ai.agent.graph_manager import build_graph
-from app.ai.agent.llm_response_dto import ScopeDecision
+from app.ai.agent.llm_response_dto import ScopeDecision, ScopeVerdict
 from app.ai.agent.workflow_manager import create_decision_model
 from app.config import get_settings
 from app.db.session import async_session_factory, dispose_engine
@@ -58,7 +58,7 @@ class OfflineSupervisor:
     """Same fail-open stand-in run_agent.py uses - no provider key needed."""
 
     async def ainvoke(self, messages: list[Any], **kwargs: Any) -> ScopeDecision:
-        return ScopeDecision(in_scope=True, reason="offline_fail_open")
+        return ScopeDecision(verdict=ScopeVerdict.IN_SCOPE, reason="offline_fail_open")
 
 
 def _arguments() -> argparse.Namespace:

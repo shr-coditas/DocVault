@@ -12,6 +12,7 @@ from app.ai.agent.agent_manager import (
     out_of_scope,
     rephrase,
     respond,
+    scope_gate,
     supervisor,
 )
 from app.ai.agent.checkpointer import get_checkpointer
@@ -29,6 +30,7 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> Any:
     builder.add_node("classify", classify)
     builder.add_node("rephrase", rephrase)
     builder.add_node("supervisor", supervisor)
+    builder.add_node("scope_gate", scope_gate)
     builder.add_node("out_of_scope", out_of_scope)
     builder.add_node("respond", respond)
 
@@ -55,6 +57,13 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> Any:
 
     builder.add_conditional_edges(
         "supervisor",
+        route,
+        ["respond", "scope_gate", "out_of_scope"],
+    )
+
+    # A borderline verdict pauses here for a human yes/no before continuing.
+    builder.add_conditional_edges(
+        "scope_gate",
         route,
         ["respond", "out_of_scope"],
     )

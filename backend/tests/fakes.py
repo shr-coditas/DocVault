@@ -9,9 +9,9 @@ import json
 import math
 import zlib
 from collections.abc import AsyncIterator, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
-from app.ai.agent.llm_response_dto import ScopeDecision
+from app.ai.agent.llm_response_dto import ScopeDecision, ScopeVerdict
 from app.services.ai_types import (
     ContextReason,
     ContextResolution,
@@ -266,12 +266,15 @@ class UnavailableSupervisor(RecordingSupervisor):
 class OfflineSupervisor(RecordingSupervisor):
     """Deterministic scope routing for integration tests."""
 
-    def __init__(self, *, in_scope: bool = True) -> None:
+    _REASONS: ClassVar[dict[ScopeVerdict, str]] = {
+        ScopeVerdict.IN_SCOPE: "potentially_relevant",
+        ScopeVerdict.BORDERLINE: "probably_unrelated",
+        ScopeVerdict.OUT_OF_SCOPE: "clearly_unrelated",
+    }
+
+    def __init__(self, *, verdict: ScopeVerdict = ScopeVerdict.IN_SCOPE) -> None:
         super().__init__()
-        self.in_scope = in_scope
+        self.verdict = verdict
 
     def decide(self, brief: dict[str, Any]) -> ScopeDecision:
-        return ScopeDecision(
-            in_scope=self.in_scope,
-            reason="potentially_relevant" if self.in_scope else "clearly_unrelated",
-        )
+        return ScopeDecision(verdict=self.verdict, reason=self._REASONS[self.verdict])

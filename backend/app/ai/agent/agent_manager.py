@@ -11,10 +11,11 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
+from langgraph.types import interrupt
 from langsmith import traceable
 
 from app.ai import prompts
-from app.ai.agent.llm_response_dto import ScopeDecision
+from app.ai.agent.llm_response_dto import ScopeDecision, ScopeVerdict
 from app.ai.agent.prompt_utils import SUPERVISOR_PROMPT, make_scope_payload
 from app.config import Settings
 from app.models.user import User
@@ -233,14 +234,43 @@ async def supervisor(state: State, runtime: Runtime[Context]) -> dict[str, objec
         "supervisor_scope_decision",
         workspace_id=str(context.workspace_id),
         actor_id=str(context.actor.id),
-        in_scope=result.in_scope,
+        verdict=result.verdict.value,
         reason=result.reason,
         documents=len(state["document_summaries"]),
     )
-    return {
-        "reason": result.reason,
-        "next_step": "respond" if result.in_scope else "out_of_scope",
-    }
+    next_step = {
+        ScopeVerdict.IN_SCOPE: "respond",
+        ScopeVerdict.BORDERLINE: "scope_gate",
+        ScopeVerdict.OUT_OF_SCOPE: "out_of_scope",
+    }[result.verdict]
+    return {"reason": result.reason, "next_step": next_step}
+
+
+@traceable(name="scope_gate", tags={"node": "scope_gate", "graph": "docvault_query"})
+async def scope_gate(state: State, runtime: Runtime[Context]) -> dict[str, object]:
+    """Pause for a human answer when the supervisor is unsure enough to ask.
+
+    Only reached on a ``borderline`` verdict - a confident ``out_of_scope``
+    verdict declines directly, with no interrupt. See docs/decisions.md,
+    2026-09-22, for why this narrow pause does not reintroduce leased turns.
+
+    Resuming re-runs this node from the top: nothing above the ``interrupt()``
+    call does any work, so that costs nothing. The resume value must be the
+    literal string ``"yes"``; anything else - including a typo or an empty
+    string - is treated as ``"no"``, because a paused turn must never
+    retrieve on an ambiguous answer.
+    """
+    del runtime
+    answer = interrupt(
+        {
+            "type": "scope_confirmation",
+            "question": state["question"],
+            "reason": state["reason"],
+        }
+    )
+    if str(answer).strip().lower() == "yes":
+        return {"next_step": "respond"}
+    return {"reason": "scope_confirmation_declined", "next_step": "out_of_scope"}
 
 
 @traceable(name="out_of_scope", tags={"node": "out_of_scope", "graph": "docvault_query"})

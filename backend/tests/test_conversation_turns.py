@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.ai import prompts
+from app.ai.agent.llm_response_dto import ScopeVerdict
 from app.config import Settings, get_settings
 from app.db.base import Base
 from app.db.session import get_db
@@ -370,7 +371,7 @@ async def test_summary_scope_router_can_decline_without_retrieval_or_generation(
     try:
         document_id = await _seed_document(env, "graded-football")
         conversation_id = await _create_conversation(env, document_ids=[document_id])
-        supervisor = OfflineSupervisor(in_scope=False)
+        supervisor = OfflineSupervisor(verdict=ScopeVerdict.OUT_OF_SCOPE)
         env.app.dependency_overrides[get_supervisor] = lambda: supervisor
         env.embedder.embedded_queries.clear()
         calls_before = env.model.calls
