@@ -107,10 +107,19 @@ class State(TypedDict):
 
 @traceable(name="guard", tags={"node": "guard", "graph": "docvault_query"})
 async def guard(state: State, runtime: Runtime[Context]) -> dict[str, object]:
+    """Also clears ``message`` for the new turn.
+
+    ``guard`` is every turn's entry point, and ``message`` is the one ``State``
+    field ``respond`` treats as "an earlier node already decided the final
+    reply" (see its ``should_retrieve`` check) - without an explicit reset
+    here, a decline/clarify from a *previous* turn would stay checkpointed
+    under this thread_id and silently short-circuit retrieval on a later,
+    unrelated turn that never set it itself.
+    """
     question = state["question"]
     guardrails = await GuardrailService(settings=runtime.context.settings).run(question)
     if guardrails.passed:
-        return {"guardrails": guardrails, "next_step": "classify"}
+        return {"guardrails": guardrails, "message": None, "next_step": "classify"}
 
     failure = guardrails.failure
     assert failure is not None
@@ -120,6 +129,7 @@ async def guard(state: State, runtime: Runtime[Context]) -> dict[str, object]:
         "confidence": 1.0,
         "decision": QueryDecision.BLOCK,
         "reason": f"{failure.name}: {failure.detail}",
+        "message": None,
         "next_step": "respond",
     }
 
@@ -266,7 +276,10 @@ async def scope_gate(state: State, runtime: Runtime[Context]) -> dict[str, objec
     answer = interrupt(
         {
             "type": "scope_confirmation",
-            "question": state["question"],
+            "question": (
+                "This looks like it might be outside the workspace's document "
+                f'scope. Search for "{state["question"]}" anyway?'
+            ),
             "reason": state["reason"],
         }
     )

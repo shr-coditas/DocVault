@@ -71,7 +71,10 @@ async def test_borderline_verdict_pauses_then_retrieves_on_yes(postgres_url: str
         payload = interrupts[0].value
         assert payload == {
             "type": "scope_confirmation",
-            "question": "What is the carry-over limit?",
+            "question": (
+                "This looks like it might be outside the workspace's document "
+                'scope. Search for "What is the carry-over limit?" anyway?'
+            ),
             "reason": "probably_unrelated",
         }
         # Nothing retrieved yet - the pause happens before any search.
