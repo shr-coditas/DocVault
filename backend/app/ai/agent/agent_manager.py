@@ -156,6 +156,7 @@ async def rephrase(state: State, runtime: Runtime[Context]) -> dict[str, object]
     if not history or resolver is None:
         return {"next_step": "supervisor"}
 
+    get_stream_writer()({"type": "status", "text": "Reading conversation context..."})
     try:
         resolution = await resolver.resolve(state["question"], history)
     except ResolverUnavailableError as exc:
@@ -204,6 +205,7 @@ async def supervisor(state: State, runtime: Runtime[Context]) -> dict[str, objec
     if not state["summaries_complete"] or not state["document_summaries"]:
         return {"reason": "summaries_incomplete", "next_step": "respond"}
 
+    get_stream_writer()({"type": "status", "text": "Checking document scope..."})
     try:
         result = await asyncio.wait_for(
             context.supervisor.ainvoke(

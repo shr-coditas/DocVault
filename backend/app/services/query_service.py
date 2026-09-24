@@ -18,6 +18,7 @@ from app.services.ai_types import (
     QueryIntent,
     QueryInterrupt,
     QueryOutcome,
+    QueryStatus,
     SearchHit,
     SearchMode,
 )
@@ -158,15 +159,16 @@ class QueryService:
         document_ids: list[uuid.UUID] | None = None,
         context_loader: QueryContextLoader | None = None,
         conversation_id: uuid.UUID | None = None,
-    ) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
+    ) -> AsyncIterator[str | QueryStatus | QueryOutcome | QueryInterrupt]:
         """Like ``handle``, but yield the answer as it is written.
 
-        Yields token deltas (``str``) followed by exactly one ``QueryOutcome`` -
-        the same value ``handle`` would have returned outright. Only the graph
-        path streams; without a supervisor and answerer configured there is no
-        model call to stream tokens from, so the legacy pipeline runs exactly as
-        ``handle`` does and its single completed outcome is the only item
-        yielded.
+        Yields token deltas (``str``), interspersed with ``QueryStatus`` notes
+        emitted before the graph's own LLM calls, followed by exactly one
+        ``QueryOutcome`` - the same value ``handle`` would have returned
+        outright. Only the graph path streams; without a supervisor and
+        answerer configured there is no model call to stream tokens from, so
+        the legacy pipeline runs exactly as ``handle`` does and its single
+        completed outcome is the only item yielded.
         """
         if not self.settings.agent_enabled or self.supervisor is None or self.answers is None:
             yield await self._handle_legacy(
@@ -263,7 +265,7 @@ class QueryService:
         *,
         conversation_id: uuid.UUID,
         context: QueryExecutionContext,
-    ) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
+    ) -> AsyncIterator[str | QueryStatus | QueryOutcome | QueryInterrupt]:
         """Like ``resume``, but yield the answer as it is written."""
         from app.ai.agent import resume_workflow_stream
 

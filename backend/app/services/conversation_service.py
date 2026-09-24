@@ -42,6 +42,7 @@ from app.services.ai_types import (
     QueryExecutionContext,
     QueryInterrupt,
     QueryOutcome,
+    QueryStatus,
     SearchHit,
     UnavailableDocument,
 )
@@ -382,11 +383,12 @@ class ConversationService:
         workspace_id: uuid.UUID,
         conversation_id: uuid.UUID,
         data: ConversationMessageCreate,
-    ) -> AsyncIterator[str | MessageSubmission]:
+    ) -> AsyncIterator[str | QueryStatus | MessageSubmission]:
         """Like ``submit_message``, but yield the answer as it is written.
 
-        Yields token deltas (``str``) as the graph streams them, then exactly
-        one ``MessageSubmission`` once the turn is generated *and* persisted -
+        Yields token deltas (``str``), interspersed with ``QueryStatus`` interim
+        notes as the graph streams them, then exactly one ``MessageSubmission``
+        once the turn is generated *and* persisted -
         the same value ``submit_message`` would have returned outright.
         Persistence only starts after the last token, unchanged from the
         synchronous path: a client that disconnects mid-stream leaves nothing
@@ -426,7 +428,7 @@ class ConversationService:
                 context_loader=load_context,
                 conversation_id=conversation_id,
             ):
-                if isinstance(item, str):
+                if isinstance(item, str | QueryStatus):
                     yield item
                 else:
                     outcome = item
@@ -662,7 +664,7 @@ class ConversationService:
         workspace_id: uuid.UUID,
         conversation_id: uuid.UUID,
         data: ConversationMessageResume,
-    ) -> AsyncIterator[str | MessageSubmission]:
+    ) -> AsyncIterator[str | QueryStatus | MessageSubmission]:
         """Like ``resume_message``, but yield the answer as it is written."""
         if self.query is None:
             raise RuntimeError("conversation query service is not configured")
@@ -697,7 +699,7 @@ class ConversationService:
                 conversation_id=conversation_id,
                 context=execution,
             ):
-                if isinstance(item, str):
+                if isinstance(item, str | QueryStatus):
                     yield item
                 else:
                     outcome = item

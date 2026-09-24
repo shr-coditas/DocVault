@@ -20,6 +20,7 @@ from app.controller.conversation_controller.dto.conversation_dto import (
 )
 from app.models.conversation import MessageStatus
 from app.models.user import User
+from app.services.ai_types import QueryStatus
 from app.services.conversation_service import (
     REDACTED_ANSWER_MESSAGE,
     ConversationRecord,
@@ -216,6 +217,8 @@ async def submit_message_stream(
         async for item in service.submit_message_stream(user, workspace_id, conversation_id, data):
             if isinstance(item, str):
                 yield f"event: token\ndata: {json.dumps(item)}\n\n"
+            elif isinstance(item, QueryStatus):
+                yield f"event: status\ndata: {json.dumps(item.text)}\n\n"
             else:
                 submission = _submission_out(item)
                 event = "interrupt" if _is_paused(submission) else "done"
@@ -261,6 +264,8 @@ async def resume_message_stream(
         async for item in service.resume_message_stream(user, workspace_id, conversation_id, data):
             if isinstance(item, str):
                 yield f"event: token\ndata: {json.dumps(item)}\n\n"
+            elif isinstance(item, QueryStatus):
+                yield f"event: status\ndata: {json.dumps(item.text)}\n\n"
             else:
                 submission = _submission_out(item)
                 event = "interrupt" if _is_paused(submission) else "done"

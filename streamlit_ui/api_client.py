@@ -478,7 +478,7 @@ def _iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str, str]]:
 def _stream_conversation_events(
     url: str, body: dict[str, Any]
 ) -> Iterator[tuple[str, Any]]:
-    """Shared SSE reader for submit/resume: ``token``/``done``/``interrupt``/``error``.
+    """Shared SSE reader for submit/resume: ``status``/``token``/``done``/``interrupt``/``error``.
 
     Unlike every other call in this module, a 401 here is not silently
     refreshed and retried - the stream has already started, so the caller
@@ -497,7 +497,7 @@ def _stream_conversation_events(
                 resp.read()
                 raise ApiError(resp.status_code, _detail_of(resp))
             for event, data in _iter_sse_events(resp.iter_lines()):
-                if event in ("token", "done", "interrupt", "error"):
+                if event in ("status", "token", "done", "interrupt", "error"):
                     yield event, json.loads(data)
     except httpx.TimeoutException as exc:
         raise ApiError(504, "The conversation request timed out.") from exc
@@ -512,11 +512,12 @@ def stream_conversation_message(
 ) -> Iterator[tuple[str, Any]]:
     """Submit one conversation exchange, yielding it as it is generated.
 
-    Yields ``("token", str)`` for each delta, then exactly one of
-    ``("done", dict)`` or ``("interrupt", dict)`` - both the same shape
-    ``submit_conversation_message`` returns, the latter meaning the turn
-    paused for scope confirmation - or ``("error", str)`` if the turn could
-    not be completed.
+    Yields ``("status", str)`` for each interim progress note (e.g. "Checking
+    document scope...") emitted before any answer text exists, ``("token",
+    str)`` for each answer delta, then exactly one of ``("done", dict)`` or
+    ``("interrupt", dict)`` - both the same shape ``submit_conversation_message``
+    returns, the latter meaning the turn paused for scope confirmation - or
+    ``("error", str)`` if the turn could not be completed.
     """
     return _stream_conversation_events(
         f"{base_url()}/workspaces/{workspace_id}/conversations/{conversation_id}/messages/stream",

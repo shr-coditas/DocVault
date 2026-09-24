@@ -73,20 +73,28 @@ def _render_sources(message: dict[str, Any]) -> None:
 def _submit_resume(workspace_id: str, conversation_id: str, answer: str) -> None:
     outcome: dict[str, Any] = {}
     try:
-
-        def _tokens() -> Any:
-            for event, payload in api.stream_resume_conversation_message(
-                workspace_id, conversation_id, answer
-            ):
-                if event == "token":
-                    yield payload
-                elif event in ("done", "interrupt"):
-                    outcome["submission"] = payload
-                elif event == "error":
-                    outcome["error"] = payload
-
         with st.chat_message("assistant"):
+            status_placeholder = st.empty()
+            cleared = [False]
+
+            def _tokens() -> Any:
+                for event, payload in api.stream_resume_conversation_message(
+                    workspace_id, conversation_id, answer
+                ):
+                    if event == "status":
+                        status_placeholder.caption(payload)
+                    elif event == "token":
+                        if not cleared[0]:
+                            status_placeholder.empty()
+                            cleared[0] = True
+                        yield payload
+                    elif event in ("done", "interrupt"):
+                        outcome["submission"] = payload
+                    elif event == "error":
+                        outcome["error"] = payload
+
             st.write_stream(_tokens())
+            status_placeholder.empty()
     except api.ApiError as exc:
         st.error(f"I could not submit that: {exc.detail}")
         return
@@ -371,19 +379,28 @@ if question:
         with st.chat_message("user"):
             st.markdown(question)
 
-        def _tokens() -> Any:
-            for event, payload in api.stream_conversation_message(
-                workspace_id, conversation_id, question
-            ):
-                if event == "token":
-                    yield payload
-                elif event in ("done", "interrupt"):
-                    outcome["submission"] = payload
-                elif event == "error":
-                    outcome["error"] = payload
-
         with st.chat_message("assistant"):
+            status_placeholder = st.empty()
+            cleared = [False]
+
+            def _tokens() -> Any:
+                for event, payload in api.stream_conversation_message(
+                    workspace_id, conversation_id, question
+                ):
+                    if event == "status":
+                        status_placeholder.caption(payload)
+                    elif event == "token":
+                        if not cleared[0]:
+                            status_placeholder.empty()
+                            cleared[0] = True
+                        yield payload
+                    elif event in ("done", "interrupt"):
+                        outcome["submission"] = payload
+                    elif event == "error":
+                        outcome["error"] = payload
+
             st.write_stream(_tokens())
+            status_placeholder.empty()
     except api.ApiError as exc:
         st.error(f"I could not submit that message: {exc.detail}")
     else:

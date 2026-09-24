@@ -15,7 +15,12 @@ from app.ai.agent.checkpointer import get_checkpointer
 from app.ai.agent.graph_manager import get_graph
 from app.ai.agent.llm_response_dto import ScopeDecision
 from app.config import Settings
-from app.services.ai_types import QueryExecutionContext, QueryInterrupt, QueryOutcome
+from app.services.ai_types import (
+    QueryExecutionContext,
+    QueryInterrupt,
+    QueryOutcome,
+    QueryStatus,
+)
 
 logger = structlog.stdlib.get_logger("docvault.agent")
 
@@ -108,6 +113,25 @@ def _interrupt_or_outcome(state: dict[str, Any]) -> QueryOutcome | QueryInterrup
     return outcome
 
 
+def _custom_stream_item(payload: dict[str, Any]) -> str | QueryStatus | None:
+    """Tell a ``respond`` token delta apart from a node's interim status note.
+
+    Both are written through ``get_stream_writer()`` as ``{"type": ..., "text":
+    ...}`` dicts (see ``agent_manager.respond``/``rephrase``/``supervisor``) -
+    only the ``type`` distinguishes them, since both carry a non-empty
+    ``text``. Anything without a recognized ``type`` is dropped rather than
+    guessed at, so a future writer call must opt in deliberately.
+    """
+    text = payload.get("text")
+    if not text:
+        return None
+    if payload.get("type") == "status":
+        return QueryStatus(text=text)
+    if payload.get("type") == "token":
+        return text
+    return None
+
+
 async def _interrupt_from_state(config: dict[str, Any]) -> QueryInterrupt:
     """Read a pending interrupt off the checkpoint once a stream ends short.
 
@@ -174,17 +198,19 @@ async def run_workflow_stream(
     context: Context,
     *,
     thread_id: str | None = None,
-) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
+) -> AsyncIterator[str | QueryStatus | QueryOutcome | QueryInterrupt]:
     """Like ``run_workflow``, but yield the answer as it is written.
 
     Yields token deltas (``str``) written by the ``respond`` node's
     ``get_stream_writer()`` calls, in order, then exactly one
     ``QueryOutcome``/``QueryInterrupt`` as the last item - the same value
-    ``run_workflow`` would have returned outright. Guard/classify/rephrase/
-    supervisor still run to completion before the first token can appear;
-    only the generation step inside ``respond`` streams, and a paused turn
-    (the scope-confirmation gate) yields no tokens at all, since ``respond``
-    never runs before the pause.
+    ``run_workflow`` would have returned outright. Guard/classify still run to
+    completion before the first item can appear, but ``rephrase`` and
+    ``supervisor`` each write one ``QueryStatus`` note before their own LLM
+    call, so a multi-turn thread has *something* to show during that wait
+    rather than looking frozen; a paused turn (the scope-confirmation gate)
+    yields no answer tokens at all, since ``respond`` never runs before the
+    pause.
 
     No transient-error retry here, unlike ``run_workflow``: a retry after a
     partial stream would either re-emit tokens the caller already forwarded to
@@ -201,9 +227,9 @@ async def run_workflow_stream(
         inputs, context=context, config=config, stream_mode=["custom", "values"]
     ):
         if mode == "custom" and isinstance(payload, dict):
-            text = payload.get("text")
-            if text:
-                yield text
+            item = _custom_stream_item(payload)
+            if item is not None:
+                yield item
         elif mode == "values":
             final_state = payload
     if final_state is not None and "outcome" in final_state:
@@ -238,7 +264,7 @@ async def resume_workflow_stream(
     context: Context,
     *,
     thread_id: str,
-) -> AsyncIterator[str | QueryOutcome | QueryInterrupt]:
+) -> AsyncIterator[str | QueryStatus | QueryOutcome | QueryInterrupt]:
     """Like ``resume_workflow``, but yield the answer as it is written."""
     config = _resume_config(context, thread_id)
     graph = get_graph()
@@ -247,9 +273,9 @@ async def resume_workflow_stream(
         Command(resume=answer), context=context, config=config, stream_mode=["custom", "values"]
     ):
         if mode == "custom" and isinstance(payload, dict):
-            text = payload.get("text")
-            if text:
-                yield text
+            item = _custom_stream_item(payload)
+            if item is not None:
+                yield item
         elif mode == "values":
             final_state = payload
     if final_state is not None and "outcome" in final_state:

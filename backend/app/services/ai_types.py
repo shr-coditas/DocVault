@@ -270,6 +270,19 @@ class DraftAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class QueryStatus:
+    """A transient interim-progress note streamed before any answer text exists.
+
+    Emitted by nodes that make an LLM call before ``respond`` starts
+    streaming tokens (``rephrase``, ``supervisor``) - see ``run_workflow_stream``
+    for how it is told apart from an actual token delta. Never persisted;
+    purely a "still working" signal for the UI.
+    """
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class QueryInterrupt:
     """A turn paused at a human-in-the-loop gate, awaiting an answer.
 
