@@ -23,6 +23,12 @@ AGENTS.md
 docs/*
 !docs/decisions.md
 
+# Model caches. fastembed resolves a Windows-style absolute cache path
+# relative on Linux, which lands the ONNX models inside the repo under a
+# directory literally named "C" (U+F03A stands in for the illegal
+# colon). Hundreds of MB that must never be committed - see AGENTS.md §10.
+**/.cache/
+
 # OS / editor
 .DS_Store
 Thumbs.db
