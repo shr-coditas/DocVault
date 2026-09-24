@@ -62,6 +62,12 @@ def _render_sources(message: dict[str, Any]) -> None:
                 else "Retrieved only"
             )
             st.caption(supplied)
+            content = source.get("content")
+            if content:
+                quoted = "\n".join(f"> {line}" for line in content.splitlines())
+                st.markdown(quoted)
+            else:
+                st.caption("Original chunk is no longer available.")
             if st.button(
                 "Open document",
                 key=f"open-source-{source['id']}",

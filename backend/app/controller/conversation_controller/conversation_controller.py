@@ -102,6 +102,7 @@ def _message_out(record: MessageRecord) -> ConversationMessageOut:
                 retrieval_rank=source.retrieval_rank,
                 supplied_to_model=source.supplied_to_model,
                 citation_marker=source.citation_marker,
+                content=record.source_content.get(source.chunk_id),
             )
             for source in record.sources
         ],

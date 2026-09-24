@@ -81,6 +81,7 @@ class ConversationMessageSourceOut(BaseModel):
     retrieval_rank: int
     supplied_to_model: bool
     citation_marker: int | None
+    content: str | None
 
 
 class UnavailableConversationDocumentOut(BaseModel):

@@ -5,7 +5,7 @@ import binascii
 import json
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import structlog
@@ -32,6 +32,7 @@ from app.models.conversation import (
 from app.models.document import Document
 from app.models.user import User
 from app.repository.conversation_repository import ConversationRepository
+from app.repository.document_chunk_repository import DocumentChunkRepository
 from app.repository.document_repository import DocumentRepository
 from app.repository.document_summary_repository import DocumentSummaryRepository
 from app.services.ai_types import (
@@ -86,6 +87,7 @@ class MessageRecord:
     sources: tuple[MessageSource, ...] = ()
     redacted: bool = False
     unavailable_documents: tuple[ConversationDocument, ...] = ()
+    source_content: dict[uuid.UUID, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +173,7 @@ class ConversationService:
         self.session = session
         self.repository = ConversationRepository(session)
         self.documents = DocumentRepository(session)
+        self.chunks = DocumentChunkRepository(session)
         self.summaries = DocumentSummaryRepository(session)
         self.audit = AuditService(session)
         self.query = query
@@ -1009,6 +1012,9 @@ class ConversationService:
         unavailable = tuple(
             document for document in pinned if document.document_id not in accessible_ids
         )
+        content_by_chunk_id = await self.chunks.content_by_ids(
+            [source.chunk_id for source in sources if source.document_id in accessible_ids]
+        )
         grouped: dict[uuid.UUID, list[MessageSource]] = {}
         for source in sources:
             grouped.setdefault(source.message_id, []).append(source)
@@ -1031,6 +1037,7 @@ class ConversationService:
                     projected_sources,
                     redacted,
                     unavailable if message.role == MessageRole.ASSISTANT else (),
+                    content_by_chunk_id,
                 )
             )
         return tuple(records)

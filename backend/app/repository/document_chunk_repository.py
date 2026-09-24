@@ -37,6 +37,21 @@ class DocumentChunkRepository:
         )
         return (await self.session.execute(stmt)).scalar_one()
 
+    async def content_by_ids(self, chunk_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str]:
+        """Live lookup for citation display; callers must have already checked access.
+
+        A chunk from a reindexed or deleted document is simply absent from the
+        result, matching how source provenance already tolerates an unresolved
+        chunk_id (see docs/decisions.md, 2026-08-13).
+        """
+        if not chunk_ids:
+            return {}
+        stmt = select(DocumentChunk.id, DocumentChunk.content).where(
+            DocumentChunk.id.in_(list(chunk_ids))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return {row.id: row.content for row in rows}
+
     def _accessible_stmt(
         self,
         *,
