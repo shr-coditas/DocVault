@@ -22,6 +22,7 @@ from app.routers.conversation_router import router as conversations_router
 from app.routers.document_router import router as documents_router
 from app.routers.folder_router import router as folders_router
 from app.routers.health_router import router as health_router
+from app.routers.integration_router import router as integrations_router
 from app.routers.query_router import router as query_router
 from app.routers.search_router import router as search_router
 from app.routers.team_router import router as teams_router
@@ -66,6 +67,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(teams_router)
     api_v1.include_router(audit_router)
     api_v1.include_router(activity_router)
+    api_v1.include_router(integrations_router)
     app.include_router(api_v1)
 
     return app

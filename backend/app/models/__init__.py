@@ -17,6 +17,11 @@ from app.models.document_grant import DocumentGrant
 from app.models.document_index import DocumentIndexRun
 from app.models.document_summary import DocumentSummary
 from app.models.folder import Folder
+from app.models.google_oauth import (
+    GoogleOAuthCredential,
+    GoogleOAuthState,
+    GoogleOAuthStatus,
+)
 from app.models.rbac import Permission, Role, role_permissions
 from app.models.refresh_token import RefreshToken
 from app.models.team import Team, TeamMember
@@ -34,6 +39,9 @@ __all__ = [
     "DocumentIndexRun",
     "DocumentSummary",
     "Folder",
+    "GoogleOAuthCredential",
+    "GoogleOAuthState",
+    "GoogleOAuthStatus",
     "MessageSource",
     "Permission",
     "RefreshToken",

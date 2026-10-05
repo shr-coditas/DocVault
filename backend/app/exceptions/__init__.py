@@ -58,12 +58,25 @@ class UnprocessableEntityError(AppError):
     title = "Unprocessable Entity"
 
 
+class ServiceUnavailableError(AppError):
+    """A feature this deployment has not configured, or an upstream that is down.
+
+    Distinct from the 500 default because it is not a fault: DocVault with no
+    Google OAuth client configured is a correct deployment that simply cannot
+    serve this one route, and saying so is more useful than an opaque error.
+    """
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    title = "Service Unavailable"
+
+
 __all__ = [
     "AppError",
     "ConflictError",
     "ForbiddenError",
     "NotFoundError",
     "PayloadTooLargeError",
+    "ServiceUnavailableError",
     "UnauthorizedError",
     "UnprocessableEntityError",
     "UnsupportedMediaTypeError",
