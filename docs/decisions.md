@@ -1060,3 +1060,316 @@ detail." Worth recording why this is not that decision reversed.
   constraints back, so the round-trip never fails on live data. The migration
   is not applied to any shared database until the feature is confirmed to
   ship.
+
+## 2026-09-29 - Fernet with a dedicated key for Google refresh tokens at rest
+
+Sub-slice 8A Item 1 stores a Google refresh token per user so the calendar
+tools can act on that user's own account. Recording how it is protected, since
+changing the scheme after rows exist means a data migration rather than a
+config edit.
+
+- **`cryptography.fernet.Fernet` under one key, from a new
+  `GOOGLE_TOKEN_ENCRYPTION_KEY` setting (`SecretStr`).** Fernet is AES-128-CBC
+  plus HMAC with a version byte and timestamp, which is the right amount of
+  cryptography to write here: none. Envelope encryption or a KMS would be the
+  answer for multi-tenant production; this is a self-hosted single-operator
+  deployment, and a second key-management service is not yet earning its place.
+- **Deliberately not derived from `JWT_SECRET`, and not the same value.**
+  Rotating a signing secret is a routine, low-consequence act; rotating this one
+  silently makes every stored credential unopenable. Tying them together would
+  make the cheap operation carry the expensive one's blast radius.
+- **All Fernet use lives in `app/utils/token_crypto.py`.** One module means one
+  place to review, and one place to change if the scheme is ever revisited. No
+  other module imports Fernet.
+- **Failure to decrypt is a product state, not a crash.** `InvalidToken` becomes
+  `TokenDecryptionError`, which the service turns into `status =
+  needs_reconnect` on the row plus a 409 - never a 500. A lost or rotated key
+  costs every connected user one reconnect click and nothing else. Google's
+  `invalid_grant` takes the identical path, which matters here because a
+  consent screen in Testing mode expires refresh tokens after seven days, so
+  this is an ordinary weekly event rather than an exceptional one.
+- **Only the refresh token is stored; access tokens are minted per use.** There
+  is no access-token or expiry column. A row read straight out of the database
+  is not usable against Google without the application's client secret as well.
+
+## 2026-09-29 - the OAuth callback is unauthenticated, so the state carries the user
+
+Streamlit authenticates with a bearer JWT header. A browser following Google's
+redirect cannot send one, so the callback route has no session and no way to
+ask who is returning. Two mechanisms replace it, and both are needed.
+
+- **A signed, expiring `state` (JWT, `typ: google_oauth_state`) names the
+  user.** A distinct `typ` from the access token means neither can be used in
+  the other's place: a stolen state cannot open the API, and an access token
+  cannot complete a consent flow. Tampering is caught on signature before the
+  database is touched.
+- **A `google_oauth_states` row makes it single-use.** A stateless token cannot
+  be revoked after one use, and single use is the property that matters most
+  here. `consume()` is a conditional `UPDATE ... RETURNING` so two simultaneous
+  callbacks cannot both win, and the claim is committed *before* the token
+  exchange - rolling it back on a failed exchange would make the state
+  replayable, which is the whole point of the row.
+- **The row also holds the PKCE `code_verifier`, encrypted.** PKCE is used even
+  though this is a confidential client with a secret. The verifier stays
+  server-side rather than riding in the state parameter, because a verifier in
+  the URL is visible to every log between here and Google - most of what PKCE
+  exists to prevent.
+- **The callback never raises.** It is reached by a browser, so an exception
+  would render an RFC 9457 problem document on an API host instead of returning
+  the user to the app. Every outcome is a redirect to
+  `GOOGLE_OAUTH_SUCCESS_REDIRECT` carrying only a success/error flag - never a
+  token, and never anything Google sent back.
+- **Both scopes are verified on the way in.** Google's granular consent lets a
+  user grant `calendar.events` and refuse `tasks`. A half-granted credential
+  would defer the failure to the moment a tool runs, so nothing is stored and
+  the user is redirected with `reason=missing_scopes`.
+- **Disconnect revokes at Google before deleting the row.** The reverse order
+  would destroy the only copy of the token needed to revoke, leaving a live
+  grant the user can only find by hand in their Google account settings. A
+  revocation that fails for any reason other than "already invalid" leaves the
+  row in place and answers 503, so the user can retry rather than be told they
+  are disconnected while the grant still stands.
+
+## 2026-09-29 - plain httpx for the OAuth endpoints, not google-auth-oauthlib
+
+The plan assumed `google_auth_oauthlib.flow.Flow`. Item 1 needs exactly three
+HTTP calls - code exchange, refresh, revoke - and §3 requires every new client
+to be non-blocking. `Flow` is synchronous (it sits on `requests`), so using it
+would mean wrapping all three in `asyncio.to_thread` to reach an API surface
+that `app/services/google_oauth_client.py` covers natively in about fifty
+lines. PKCE is likewise three lines of `hashlib` rather than a library feature
+to configure.
+
+This is not a rejection of the Google libraries generally: Item 3 still wants
+`google-api-python-client` for the Calendar and Tasks resources, where
+hand-rolling would mean reimplementing real API clients rather than three form
+posts. The dividing line is whether the library is doing something harder than
+the call it replaces.
+
+One consequence worth stating: the `id_token` returned by the token endpoint is
+read **without** signature verification, to label which Google account was
+connected. That is safe only because it arrived over TLS on our own direct POST
+to Google's token endpoint with no third party in between - the one case
+Google's own documentation says needs no verification. An `id_token` arriving
+by any other route must be verified, and the account label is never an
+authorization input.
+
+## 2026-09-29 - the calendar intent node sits after classify and before rephrase
+
+Sub-slice 8A Item 2 adds one model call per document question to decide whether
+the turn is asking to write to the user's Google account. Where it sits in the
+graph is the whole decision; both neighbours were chosen, not inherited.
+
+- **After `classify`.** `guard` has already rejected junk and the rule
+  classifier has already handled chitchat, injection and the keyword
+  out-of-scope cases, all without a model call. Only a real document question
+  ever reaches this node, so the cheapest possible turns stay free.
+- **Before `rephrase`, which is the one that is easy to get wrong.** Rephrasing
+  exists to turn a follow-up into a standalone *document* query. Run it first
+  and *"add that to my calendar"* arrives here as *"when is the team outing"* -
+  a perfectly good document question with the request to record anything
+  rewritten out of it. The node therefore reads the raw question plus the
+  previous turn, and `rephrase` still runs afterwards on the same raw question
+  for the retrieval path.
+- **A model call, not a regex.** The request that matters carries no date, no
+  event name and no fixed phrasing. Patterns broad enough to catch *"add that
+  to my calendar"* also catch *"what does the policy say about the calendar
+  year"*, which would route a document question into a tool loop. The existing
+  rule classifier stays exactly where it is; this is a second, narrower
+  question asked only after it has had its say.
+- **Bounded to one previous turn.** Enough to resolve a bare *"that"*, and no
+  more: additional turns are noise for a yes/no, and each one is another chance
+  for retrieved document text to argue with the prompt. The payload is
+  `{question, previous_turns}` and carries no workspace, actor or document id -
+  the model chooses *what kind of request this is*, never *whose account* or
+  *what may be read*.
+- **Fails open to the RAG path**, the way `supervisor` already does:
+  unconfigured, timed out, and malformed-response all resolve to "not a
+  calendar request". The prompt likewise tells the model to answer false when
+  unsure. The asymmetry is deliberate - a wrong false costs an ordinary
+  document answer, a wrong true costs a tool loop the user never asked for.
+- **Item 2 detects and records; Item 3 routes.** The edge on to `rephrase` is
+  still unconditional, because the calendar subgraph does not exist yet. A
+  detected request therefore still receives the normal document answer, which
+  keeps the half-built feature from being worse than no feature at all. The
+  node already writes `calendar_request` into graph state for Item 3 to route
+  on without re-asking the model.
+
+One consequence worth recording: `agent_max_steps` moved from a default of 8 to
+10 (and its floor from 6 to 8). The longest legal path is now 8 super-steps -
+guard, classify, detect_calendar_intent, rephrase, supervisor, scope_gate,
+out_of_scope, respond - and a recursion limit exactly equal to the longest legal
+path leaves no margin at all. This remains a defensive backstop against a
+runaway graph, not a product budget.
+
+## 2026-09-30 - the calendar subgraph, its tools, and why writes stay off by default
+
+Sub-slice 8A Item 3 builds `app/ai/calendar_agent/`: a `bind_tools` model, a
+real `ToolNode`/`tools_condition` loop, and the create/search tools themselves.
+Four decisions here are not obvious from the diff.
+
+- **A second, separate `StateGraph`, not a retrofit of the main one.**
+  `ToolNode`/`tools_condition` need a `messages: Annotated[list, add_messages]`
+  channel; `agent_manager.State` has none, and every one of its seven nodes
+  routes through plain dicts and `next_step`. Adding a `messages` field to that
+  `State` for the sole benefit of one node would put a message log next to six
+  that never touch it. The subgraph is invoked from a single new node in the
+  main graph (`run_calendar_agent`), which is also where the two state shapes
+  meet: it turns the question into the subgraph's initial `HumanMessage` and
+  turns the subgraph's final `AIMessage` back into the main graph's `message`/
+  `decision` fields - the same shape `respond` already uses for chitchat.
+- **`CalendarToolkit` supplies three tools (create-event, search-events, and
+  the calendar-listing helper search needs); Tasks is hand-written**, because
+  the toolkit has no Tasks coverage at all - separate API, separate scope.
+  Update/move/delete are never bound: a model that can delete a user's calendar
+  entries is a far larger blast radius than "add something from a document
+  answer" needs, and the toolkit's own docs carry a security warning about
+  exactly that.
+- **Per-user credentials reach the tools by construction, not as a model
+  argument.** `build_calendar_tools(access_token)` builds one `Credentials`
+  object and closes over it when constructing each tool; the model chooses
+  *what* to create, and has no argument through which it could choose *whose*
+  calendar. Tools are rebuilt fresh per turn from a token
+  `GoogleOAuthService.access_token()` mints on demand - never cached, matching
+  that method's own "mint fresh, never persist" contract.
+- **`ToolNode`'s default `handle_tool_errors` does not do what the name
+  suggests.** It only catches its own argument-validation errors
+  (`ToolInvocationError`) and *re-raises* anything a tool itself throws - a
+  Google 4xx included - which would crash the whole query turn. Verified by
+  reproducing it directly against a raising tool before writing
+  `call_tools`: only `ToolNode(tools, handle_tool_errors=True)` turns a raised
+  exception into an error `ToolMessage` the agent can see and explain. Never
+  assume the default is "catch and report" without checking the installed
+  version.
+
+**The routing edge exists; live writes do not, yet.** `detect_calendar_intent`
+now routes to `calendar_agent` instead of `rephrase` whenever it detects a
+request *and* the new `Settings.calendar_write_enabled` is on - default
+**off**. The subgraph itself has no confirmation gate: that is Sub-slice 8A
+Item 4's job, and nesting an `interrupt()` inside a subgraph invoked by hand
+from a plain node function (rather than compiled with a shared checkpointer
+and added as a native LangGraph subgraph node) needs its own resume-plumbing
+work that Item 4 is where it belongs, not a leftover in Item 3. Leaving the
+flag off means a developer with a real connected Google account cannot
+accidentally write to it this session; flipping it on is a deliberate,
+logged opt-in until Item 4 replaces the flag with the gate itself.
+
+## 2026-09-30 - `calendar_gate`: a subgraph interrupt shared with the outer checkpointer
+
+Sub-slice 8A Item 4 adds the human confirmation gate Item 3 left as a flag.
+The graph shape (`app/ai/calendar_agent/graph_manager.py`) is now
+`calendar_agent -(write tool call)-> calendar_gate -(confirmed)-> tools`, with
+a plain read tool call skipping the gate entirely and a decline or garbled
+answer ending the turn at `calendar_gate` itself. Three things here are not
+obvious from the diff.
+
+- **`interrupt()` inside a subgraph invoked by hand (not `add_node(subgraph)`)
+  needs the *same* checkpointer instance *and* the parent node's own ambient
+  config, or it cannot pause at all.** Verified with a throwaway two-graph
+  repro before touching the real code: an inner graph's `interrupt()`
+  propagates all the way out through the outer graph's own `ainvoke()` as
+  `__interrupt__` - and a later `Command(resume=...)` on the *outer* graph
+  correctly re-enters and completes the inner one - **only** when (a) both
+  graphs are compiled with the same `BaseCheckpointSaver` object and (b) the
+  outer node passes its own ambient config (`langgraph.config.get_config()`)
+  into the inner `.ainvoke()` call unchanged. Get either wrong - a fresh
+  config, or a different checkpointer instance - and the inner `interrupt()`
+  either raises outright or pauses somewhere the outer resume can never find.
+  `get_calendar_graph()` now mirrors `get_graph()`'s exact caching pattern
+  (keyed on `get_checkpointer()`, the same process-wide singleton) so the two
+  graphs are never accidentally out of sync, and `run_calendar_agent` calls
+  `get_config()` and threads it through.
+- **A resumed `run_calendar_agent` reruns whole, including the Google token
+  mint.** LangGraph resumes by re-running the entire paused task, not by
+  continuing mid-function - true of every node above an interrupt in this
+  codebase (`scope_gate` says as much), but here the code above the pause
+  actually costs something: a second `access_token()` call and a second
+  `build_calendar_tools()`. Accepted rather than restructured: a token refresh
+  from a stored refresh token is cheap, and splitting the bridge node just to
+  save one mint is not worth the complexity.
+- **The gate confirms only the pending *write* tool call, never a read one.**
+  The plan's own ASCII diagram routes every tool call through the gate; built
+  narrower on purpose, since asking a human to confirm `search_events` or
+  `get_calendars_info` would just be a wasted round trip for something that
+  never touches their account. `_route_after_model` checks the model's
+  `tool_calls` for `create_calendar_event`/`create_google_task` specifically;
+  anything else goes straight to `tools`.
+- **One DTO, not two endpoints.** The written plan called for a separate
+  `ConversationCalendarResume` model and (by implication) its own resume
+  route, so `scope_gate`'s tight `answer: str` contract would not have to
+  loosen. Implemented instead as one `ConversationMessageResume` with
+  `answer: str | None` (unchanged constraints) and a new, separately-validated
+  `calendar: CalendarResumeAnswer | None`, with a model validator requiring
+  exactly one. This keeps `answer`'s contract exactly as tight as before while
+  avoiding a second router route, controller pair, and SSE-event duplication
+  for a shape only Item 5's not-yet-built UI will ever call. Revisit if a
+  third gate kind ever needs its own shape - at that point the single-DTO
+  approach stops paying for itself.
+- **Kind-neutral edit payload.** `calendar_gate` never asks the caller to know
+  either tool's argument schema. Both the interrupt's `payload.proposed` and
+  the resume answer's edit fields use one shape - `title`/`start`/`end`/
+  `notes` - and `_build_tool_call` maps that onto `create_calendar_event`'s or
+  `create_google_task`'s actual arguments depending on the confirmed kind. An
+  edited field overrides the model's proposal; an absent one keeps it.
+
+**Not yet exercised: a Postgres-backed round trip for this specific gate.**
+Tests use `InMemorySaver` - a deliberate choice, since the pause/resume
+mechanism this gate depends on is generic to any `BaseCheckpointSaver` and
+`test_scope_gate.py` already proves it against the real
+`AsyncPostgresSaver`. Still unverified against a real Google account, exactly
+as Item 3 left it - that is Item 5's manual smoke test, once
+`calendar_write_enabled` is deliberately turned on.
+
+## 2026-09-30 - the Streamlit Event/Task form and a standing "Connect Google" prompt
+
+Sub-slice 8A Item 5 adds `streamlit_ui`'s side of `calendar_gate`: a form in
+`views/chat.py`'s `_render_interrupt`, plus new `api_client.py` calls. Three
+choices here are not obvious from the diff.
+
+- **One kind-neutral form, not two conditional layouts.** `calendar_gate`'s
+  interrupt and resume answer already speak one shape - `title`/`start`/`end`/
+  `notes` regardless of Event or Task (see the 09-30 entry above) - because
+  widgets inside a single `st.form` do not rerun on a `st.radio` change until
+  submit, so branching the visible fields on the live Event/Task choice would
+  show stale fields until the form is submitted. Showing all four fields
+  always, labeled generically ("Start (or due date, for a task)"), sidesteps
+  that Streamlit limitation entirely rather than fighting it with extra
+  reruns.
+- **The consent URL is fetched only on a button click, never on every sidebar
+  render.** `GoogleOAuthService.authorization_url` mints a single-use
+  `google_oauth_states` row each time it is called - and a naive
+  `st.link_button` needs that URL at render time, which in Streamlit's
+  rerun-per-interaction model would mean minting one unused row per rerun for
+  every disconnected user idling on any page. Fetched once into
+  `st.session_state["_google_authorize_url"]` behind a plain button instead,
+  revealed as a real `st.link_button` on the rerun the button click already
+  triggers, and dropped again once `/status` reports connected.
+- **The "not connected" branch lives in the sidebar, not inside
+  `_render_interrupt`.** `calendar_gate` only ever fires from inside
+  `run_calendar_agent`, which itself never reaches the subgraph unless
+  `GoogleOAuthService.status` already reports connected (see Item 3) - so a
+  defensive "connect your account" fallback inside the calendar confirmation
+  form would be dead code. The connect/reconnect/disconnect prompt is instead
+  a standing sidebar section, independent of any one conversation or
+  interrupt, so a user learns they need to connect *before* ever asking a
+  calendar question, not only after a request has already failed.
+
+**Verification 2026-09-30.** `ruff format --isolated`/`ruff check --isolated`
+clean on both changed files (`streamlit_ui`'s own default 88-char config, not
+backend's 100-char one - see the 2026-09-22 note on why `--isolated` matters
+here). Both files pass Python compilation. The full app was booted headless
+(`streamlit run app.py --server.headless true`) and answered its own port
+with 200, with nothing in its log but the normal startup banner - an
+import-time smoke only, since `chat.py`'s body does not execute until a
+session actually navigates there with `current_workspace_id` already set by
+the real login/workspace-select flow.
+
+**Not done, and deliberately not fabricated:** the actual manual smoke test -
+connect a real test Google account through the live consent screen, ask a
+question whose answer has a date, say "add that to my calendar", confirm as
+an Event and see it land in Google Calendar, repeat as a Task and see it land
+in Google Tasks - has not been run. That needs a human at a real browser with
+real Google credentials, which this session does not have; recording a
+result without one would violate this repo's own "never fabricate" rule.
+`calendar_write_enabled` must also be deliberately turned on first (see Item
+3's ADR entry) - it still defaults to off.

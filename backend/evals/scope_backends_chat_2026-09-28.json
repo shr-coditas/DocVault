@@ -1,0 +1,328 @@
+{
+  "backends": [
+    {
+      "accuracy": 0.812,
+      "backend": "chat",
+      "calls": 32,
+      "confusion": {
+        "borderline->borderline": 8,
+        "borderline->in_scope": 2,
+        "in_scope->failure": 4,
+        "in_scope->in_scope": 10,
+        "out_of_scope->out_of_scope": 8
+      },
+      "latency": {
+        "max_s": 2.87,
+        "mean_s": 1.294,
+        "p50_s": 1.133,
+        "p95_s": 2.351
+      },
+      "model": "gemini-3.1-flash-lite",
+      "outcomes": {
+        "failure": 4,
+        "match": 26,
+        "other_mismatch": 2
+      },
+      "runs": [
+        {
+          "attempt": 1,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "vpf-limit",
+          "outcome": "match",
+          "seconds": 2.351,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "vpf-stop-midyear",
+          "outcome": "match",
+          "seconds": 2.87,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "vpf-fields",
+          "outcome": "match",
+          "seconds": 2.006,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "welfare-contract-staff",
+          "outcome": "match",
+          "seconds": 1.038,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "welfare-trek",
+          "outcome": "match",
+          "seconds": 1.23,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "welfare-approver",
+          "outcome": "match",
+          "seconds": 1.99,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "welfare-carryover",
+          "outcome": "match",
+          "seconds": 1.491,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "casual-leave",
+          "outcome": "match",
+          "seconds": 1.212,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 1,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "notice-period",
+          "outcome": "other_mismatch",
+          "seconds": 0.953,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "client-travel",
+          "outcome": "match",
+          "seconds": 1.131,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 1,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "maternity-leave",
+          "outcome": "match",
+          "seconds": 1.119,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 1,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "performance-rating",
+          "outcome": "match",
+          "seconds": 0.947,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 1,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "capital-australia",
+          "outcome": "match",
+          "seconds": 1.217,
+          "verdict": "out_of_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "reverse-linked-list",
+          "outcome": "match",
+          "seconds": 1.126,
+          "verdict": "out_of_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "tesla-deliveries",
+          "outcome": "match",
+          "seconds": 1.294,
+          "verdict": "out_of_scope"
+        },
+        {
+          "attempt": 1,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "nginx-502",
+          "outcome": "match",
+          "seconds": 1.041,
+          "verdict": "out_of_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "in_scope",
+          "failure_type": "TimeoutError",
+          "id": "vpf-limit",
+          "outcome": "failure",
+          "seconds": 10.01,
+          "verdict": null
+        },
+        {
+          "attempt": 2,
+          "expected": "in_scope",
+          "failure_type": "TimeoutError",
+          "id": "vpf-stop-midyear",
+          "outcome": "failure",
+          "seconds": 10.001,
+          "verdict": null
+        },
+        {
+          "attempt": 2,
+          "expected": "in_scope",
+          "failure_type": "TimeoutError",
+          "id": "vpf-fields",
+          "outcome": "failure",
+          "seconds": 10.007,
+          "verdict": null
+        },
+        {
+          "attempt": 2,
+          "expected": "in_scope",
+          "failure_type": "TimeoutError",
+          "id": "welfare-contract-staff",
+          "outcome": "failure",
+          "seconds": 10.017,
+          "verdict": null
+        },
+        {
+          "attempt": 2,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "welfare-trek",
+          "outcome": "match",
+          "seconds": 1.344,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "welfare-approver",
+          "outcome": "match",
+          "seconds": 0.953,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "in_scope",
+          "failure_type": null,
+          "id": "welfare-carryover",
+          "outcome": "match",
+          "seconds": 1.135,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "casual-leave",
+          "outcome": "match",
+          "seconds": 1.126,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 2,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "notice-period",
+          "outcome": "other_mismatch",
+          "seconds": 1.191,
+          "verdict": "in_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "client-travel",
+          "outcome": "match",
+          "seconds": 1.158,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 2,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "maternity-leave",
+          "outcome": "match",
+          "seconds": 1.046,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 2,
+          "expected": "borderline",
+          "failure_type": null,
+          "id": "performance-rating",
+          "outcome": "match",
+          "seconds": 0.968,
+          "verdict": "borderline"
+        },
+        {
+          "attempt": 2,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "capital-australia",
+          "outcome": "match",
+          "seconds": 1.045,
+          "verdict": "out_of_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "reverse-linked-list",
+          "outcome": "match",
+          "seconds": 1.052,
+          "verdict": "out_of_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "tesla-deliveries",
+          "outcome": "match",
+          "seconds": 1.054,
+          "verdict": "out_of_scope"
+        },
+        {
+          "attempt": 2,
+          "expected": "out_of_scope",
+          "failure_type": null,
+          "id": "nginx-502",
+          "outcome": "match",
+          "seconds": 1.138,
+          "verdict": "out_of_scope"
+        }
+      ]
+    }
+  ],
+  "cases": 16,
+  "documents": [
+    {
+      "title": "RH_HR_D28_Staff Welfare Policy.pdf"
+    },
+    {
+      "title": "Employee-VPF-Contribution-Application-Form (3).pdf"
+    }
+  ],
+  "repeats": 2
+}
