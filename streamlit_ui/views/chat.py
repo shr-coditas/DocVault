@@ -110,10 +110,132 @@ def _submit_resume(workspace_id: str, conversation_id: str, answer: str) -> None
         st.rerun()
 
 
+def _submit_calendar_resume(
+    workspace_id: str,
+    conversation_id: str,
+    decision: str,
+    *,
+    title: str | None,
+    start: str | None,
+    end: str | None,
+    notes: str | None,
+) -> None:
+    """Like ``_submit_resume``, answering a ``calendar_confirmation`` gate."""
+    outcome: dict[str, Any] = {}
+    try:
+        with st.chat_message("assistant"):
+            status_placeholder = st.empty()
+            cleared = [False]
+
+            def _tokens() -> Any:
+                for event, payload in api.stream_resume_calendar_message(
+                    workspace_id,
+                    conversation_id,
+                    decision,
+                    title=title,
+                    start=start,
+                    end=end,
+                    notes=notes,
+                ):
+                    if event == "status":
+                        status_placeholder.caption(payload)
+                    elif event == "token":
+                        if not cleared[0]:
+                            status_placeholder.empty()
+                            cleared[0] = True
+                        yield payload
+                    elif event in ("done", "interrupt"):
+                        outcome["submission"] = payload
+                    elif event == "error":
+                        outcome["error"] = payload
+
+            st.write_stream(_tokens())
+            status_placeholder.empty()
+    except api.ApiError as exc:
+        st.error(f"I could not submit that: {exc.detail}")
+        return
+    if "error" in outcome:
+        st.error(outcome["error"])
+    else:
+        st.rerun()
+
+
+def _render_calendar_interrupt(
+    message: dict[str, Any], workspace_id: str, conversation_id: str
+) -> None:
+    """Sub-slice 8A Item 4: the model wants to write to Google Calendar or
+    Tasks. One form asks both questions the backend's single ``interrupt()``
+    carries - which kind, and what details - so confirming is one round trip.
+
+    Prefilled with the model's proposal; any field left as-is is sent back
+    unchanged, and ``calendar_gate`` treats a blank field the same way (falls
+    back to its own proposed value) - see that node's docstring.
+    """
+    interrupt = message.get("interrupt") or {}
+    payload = interrupt.get("payload") or {}
+    proposed = payload.get("proposed") or {}
+    question = interrupt.get("question") or "Add this to your Google account?"
+    st.info(question)
+
+    message_id = message["id"]
+    with st.form(key=f"cal-form-{message_id}"):
+        kind = st.radio(
+            "Add as",
+            options=["event", "task"],
+            format_func=str.title,
+            key=f"cal-kind-{message_id}",
+            horizontal=True,
+        )
+        title = st.text_input(
+            "Title", value=proposed.get("title") or "", key=f"cal-title-{message_id}"
+        )
+        start_col, end_col = st.columns(2)
+        start = start_col.text_input(
+            "Start (or due date, for a task)",
+            value=proposed.get("start") or "",
+            key=f"cal-start-{message_id}",
+        )
+        end = end_col.text_input(
+            "End (event only)",
+            value=proposed.get("end") or "",
+            key=f"cal-end-{message_id}",
+        )
+        notes = st.text_area(
+            "Notes", value=proposed.get("notes") or "", key=f"cal-notes-{message_id}"
+        )
+        add_col, cancel_col = st.columns(2)
+        add_clicked = add_col.form_submit_button("Add", type="primary", width="stretch")
+        cancel_clicked = cancel_col.form_submit_button("Cancel", width="stretch")
+
+    if add_clicked:
+        _submit_calendar_resume(
+            workspace_id,
+            conversation_id,
+            kind,
+            title=title or None,
+            start=start or None,
+            end=end or None,
+            notes=notes or None,
+        )
+    elif cancel_clicked:
+        _submit_calendar_resume(
+            workspace_id,
+            conversation_id,
+            "decline",
+            title=None,
+            start=None,
+            end=None,
+            notes=None,
+        )
+
+
 def _render_interrupt(
     message: dict[str, Any], workspace_id: str, conversation_id: str
 ) -> None:
     interrupt = message.get("interrupt") or {}
+    if interrupt.get("type") == "calendar_confirmation":
+        _render_calendar_interrupt(message, workspace_id, conversation_id)
+        return
     question = interrupt.get("question") or (
         "This looks outside the conversation's document scope. Should I search anyway?"
     )
@@ -185,6 +307,53 @@ def _load_recent_conversations() -> list[dict[str, Any]]:
         return []
 
 
+def _render_google_connection() -> None:
+    """A standing sidebar prompt, not tied to any one conversation - the
+    account has to be connected before "add that to my calendar" can ever
+    reach ``calendar_gate``. ``google_connection_status`` always answers
+    (``connected: False`` on an unconfigured deployment too), so this never
+    breaks page load; only the "Connect" click can raise.
+    """
+    try:
+        status = api.google_connection_status()
+    except api.ApiError:
+        return
+    st.divider()
+    if status.get("connected") and not status.get("needs_reconnect"):
+        st.session_state.pop("_google_authorize_url", None)  # stale once connected
+        email = status.get("google_account_email")
+        st.caption(f"Google connected{f' ({email})' if email else ''}")
+        if st.button("Disconnect Google", key="google-disconnect", width="stretch"):
+            try:
+                api.disconnect_google()
+            except api.ApiError as exc:
+                st.error(exc.detail)
+                return
+            st.rerun()
+        return
+    label = (
+        "Reconnect Google"
+        if status.get("needs_reconnect")
+        else "Connect Google Calendar"
+    )
+    st.caption("Connect your Google account to add things to Calendar or Tasks.")
+    # A consent URL is single-use server-side state, not a static link - fetch
+    # it only on click (into session state, revealed on the rerun a Streamlit
+    # button already triggers) rather than on every sidebar render, or a
+    # disconnected user idling on any page would mint an unused state row per
+    # rerun.
+    authorize_url = st.session_state.get("_google_authorize_url")
+    if authorize_url:
+        st.link_button(label, authorize_url, width="stretch")
+    elif st.button(label, key="google-connect", width="stretch"):
+        try:
+            st.session_state["_google_authorize_url"] = api.google_authorize_url()
+        except api.ApiError as exc:
+            st.error(f"Could not start the Google connection: {exc.detail}")
+        else:
+            st.rerun()
+
+
 active_id = chat_state.active_conversation_id()
 recent_conversations = _load_recent_conversations()
 
@@ -203,6 +372,8 @@ with st.sidebar:
         ):
             chat_state.activate_conversation(recent_id)
             st.rerun()
+
+    _render_google_connection()
 
 title_col, new_col, delete_col = st.columns([5, 1, 1], vertical_alignment="center")
 title_col.title("Ask DocVault")

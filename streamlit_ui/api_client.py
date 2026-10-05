@@ -540,6 +540,68 @@ def stream_resume_conversation_message(
     )
 
 
+def _calendar_answer(
+    decision: str,
+    *,
+    title: str | None,
+    start: str | None,
+    end: str | None,
+    notes: str | None,
+) -> dict[str, Any]:
+    return {
+        "calendar": {
+            "decision": decision,
+            "title": title,
+            "start": start,
+            "end": end,
+            "notes": notes,
+        }
+    }
+
+
+def stream_resume_calendar_message(
+    workspace_id: str,
+    conversation_id: str,
+    decision: str,
+    *,
+    title: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    notes: str | None = None,
+) -> Iterator[tuple[str, Any]]:
+    """Answer a pending ``calendar_confirmation`` gate (Sub-slice 8A Item 4),
+    streaming the same way ``stream_resume_conversation_message`` does.
+
+    ``decision`` is ``"event"``, ``"task"``, or ``"decline"``; the other
+    fields are edits - each left ``None`` keeps the value the interrupt
+    proposed (see ``calendar_gate`` on the backend).
+    """
+    return _stream_conversation_events(
+        f"{base_url()}/workspaces/{workspace_id}/conversations/{conversation_id}/messages/resume/stream",
+        _calendar_answer(decision, title=title, start=start, end=end, notes=notes),
+    )
+
+
+# --- integrations ---------------------------------------------------------
+
+
+def google_connection_status() -> dict[str, Any]:
+    """Safe to call unconditionally - always answers, even when the Google
+    integration is not configured at all (``connected: False``, no error)."""
+    return _request("GET", "/integrations/google/status").json()
+
+
+def google_authorize_url() -> str:
+    """The consent URL to open in a real browser tab - raises ``ApiError`` if
+    the Google integration is not configured, so call this only when the user
+    actually clicks a "Connect" button, not on every page load."""
+    return _request("GET", "/integrations/google/authorize").json()["authorization_url"]
+
+
+def disconnect_google() -> None:
+    _request("DELETE", "/integrations/google")
+
+
 # --- sharing ------------------------------------------------------------
 
 
