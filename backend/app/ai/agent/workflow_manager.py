@@ -13,7 +13,7 @@ from langgraph.types import Command
 from app.ai.agent.agent_manager import Context
 from app.ai.agent.checkpointer import get_checkpointer
 from app.ai.agent.graph_manager import get_graph
-from app.ai.agent.llm_response_dto import ScopeDecision
+from app.ai.agent.llm_response_dto import CalendarIntent, ScopeDecision
 from app.config import Settings
 from app.services.ai_types import (
     QueryExecutionContext,
@@ -38,22 +38,82 @@ _TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
-def create_decision_model(settings: Settings) -> Runnable[Any, Any]:
+def _chat_model(
+    settings: Settings,
+    *,
+    provider: str,
+    model_name: str,
+) -> Any:
     from langchain.chat_models import init_chat_model
 
-    provider = settings.agent_model_provider or settings.llm_provider
-    model_name = settings.agent_model or settings.llm_model
     credentials: dict[str, Any] = {}
     if provider == "google_genai" and settings.google_studio_api_key:
         credentials["api_key"] = settings.google_studio_api_key
-    model = init_chat_model(
+    return init_chat_model(
         model=model_name,
         model_provider=provider,
         temperature=0,
         max_tokens=settings.agent_max_output_tokens,
         **credentials,
     )
-    return model.with_structured_output(ScopeDecision)
+
+
+def _structured_model(
+    settings: Settings,
+    schema: type[Any],
+    *,
+    provider: str,
+    model_name: str,
+) -> Runnable[Any, Any]:
+    model = _chat_model(settings, provider=provider, model_name=model_name)
+    return model.with_structured_output(schema)
+
+
+def create_decision_model(settings: Settings) -> Runnable[Any, Any]:
+    return _structured_model(
+        settings,
+        ScopeDecision,
+        provider=settings.agent_model_provider or settings.llm_provider,
+        model_name=settings.agent_model or settings.llm_model,
+    )
+
+
+def create_calendar_intent_model(settings: Settings) -> Runnable[Any, Any]:
+    """The cheap yes/no router for Sub-slice 8A.
+
+    Falls back through the agent model to the answering model, so this is
+    configurable without being mandatory - an unset pair behaves exactly like
+    the supervisor's model choice rather than failing at startup.
+    """
+    return _structured_model(
+        settings,
+        CalendarIntent,
+        provider=(
+            settings.calendar_intent_model_provider
+            or settings.agent_model_provider
+            or settings.llm_provider
+        ),
+        model_name=(settings.calendar_intent_model or settings.agent_model or settings.llm_model),
+    )
+
+
+def create_calendar_agent_model(settings: Settings) -> Any:
+    """The tool-calling model for Sub-slice 8A Item 3's calendar subgraph.
+
+    Returns the bare chat model, not a structured-output wrapper: the
+    subgraph calls ``.bind_tools(...)`` itself once the per-turn tool list is
+    built from the caller's live Google credentials (see
+    ``calendar_agent.agent_manager``) - binding here would fix the tool list
+    at settings-load time, before any user is known. Shares the agent model
+    setting with the supervisor rather than adding a third model knob; unlike
+    the cheap yes/no detector, tool selection benefits from the same model
+    quality the supervisor already uses.
+    """
+    return _chat_model(
+        settings,
+        provider=settings.agent_model_provider or settings.llm_provider,
+        model_name=settings.agent_model or settings.llm_model,
+    )
 
 
 def _langfuse_callbacks() -> list[Any]:
@@ -102,7 +162,12 @@ def _resume_config(context: Context, thread_id: str) -> dict[str, Any]:
 
 
 def _interrupt_from_value(value: dict[str, Any]) -> QueryInterrupt:
-    return QueryInterrupt(type=value["type"], question=value["question"], reason=value["reason"])
+    return QueryInterrupt(
+        type=value["type"],
+        question=value["question"],
+        reason=value["reason"],
+        payload=value.get("payload"),
+    )
 
 
 def _interrupt_or_outcome(state: dict[str, Any]) -> QueryOutcome | QueryInterrupt:
@@ -132,20 +197,28 @@ def _custom_stream_item(payload: dict[str, Any]) -> str | QueryStatus | None:
     return None
 
 
-async def _interrupt_from_state(config: dict[str, Any]) -> QueryInterrupt:
-    """Read a pending interrupt off the checkpoint once a stream ends short.
+async def _stream_result(
+    config: dict[str, Any], final_state: dict[str, Any] | None
+) -> QueryOutcome | QueryInterrupt:
+    """Decide what a finished stream produced: a pause, or this turn's outcome.
 
     ``astream``'s ``"values"``/``"custom"`` modes do not reliably surface
-    ``__interrupt__`` the way ``ainvoke``'s return value does, so a stream
-    that ends without ever producing an ``outcome`` falls back to the
+    ``__interrupt__`` the way ``ainvoke``'s return value does, so the
     checkpoint's own state snapshot - the stable, documented way to read a
-    pause regardless of streaming mode.
+    pause regardless of streaming mode - is checked *first*. An ``outcome``
+    in the streamed state cannot be trusted on its own: the thread_id is
+    per-conversation, so a turn that pauses before ``respond`` still streams
+    the previous turn's checkpointed ``outcome``, and trusting it would save
+    that stale answer again instead of the pause.
     """
     snapshot = await get_graph().aget_state(config)
     interrupts = [item for task in snapshot.tasks for item in task.interrupts]
-    if not interrupts:
-        raise RuntimeError("the graph stream ended without a final outcome or interrupt")
-    return _interrupt_from_value(interrupts[0].value)
+    if interrupts:
+        return _interrupt_from_value(interrupts[0].value)
+    if final_state is not None and "outcome" in final_state:
+        outcome: QueryOutcome = final_state["outcome"]
+        return outcome
+    raise RuntimeError("the graph stream ended without a final outcome or interrupt")
 
 
 async def run_workflow(
@@ -232,26 +305,26 @@ async def run_workflow_stream(
                 yield item
         elif mode == "values":
             final_state = payload
-    if final_state is not None and "outcome" in final_state:
-        yield final_state["outcome"]
-        return
-    yield await _interrupt_from_state(config)
+    yield await _stream_result(config, final_state)
 
 
 async def resume_workflow(
-    answer: str,
+    answer: str | dict[str, Any],
     context: Context,
     *,
     thread_id: str,
 ) -> QueryOutcome | QueryInterrupt:
-    """Resume a turn paused at the HITL scope-confirmation gate.
+    """Resume a turn paused at a human-in-the-loop gate.
 
-    ``answer`` becomes ``scope_gate``'s ``interrupt()`` return value; only a
-    literal ``"yes"`` (case/whitespace-insensitive) proceeds to retrieval,
-    anything else declines. No transient-error retry here, for the same
-    reason ``run_workflow_stream`` has none: unlike a fresh turn, ``None``
-    would resume from the last checkpoint rather than re-supplying the human
-    answer, so a blind retry could silently drop it.
+    ``answer`` becomes whichever gate is currently paused' ``interrupt()``
+    return value: ``scope_gate`` expects a literal ``"yes"``
+    (case/whitespace-insensitive) to proceed, anything else declines;
+    ``calendar_gate`` (Sub-slice 8A Item 4) expects a
+    ``{"decision": "event"|"task", ...}`` dict instead, and treats anything
+    else - including a plain string - as declined. No transient-error retry
+    here, for the same reason ``run_workflow_stream`` has none: unlike a
+    fresh turn, ``None`` would resume from the last checkpoint rather than
+    re-supplying the human answer, so a blind retry could silently drop it.
     """
     config = _resume_config(context, thread_id)
     graph = get_graph()
@@ -260,7 +333,7 @@ async def resume_workflow(
 
 
 async def resume_workflow_stream(
-    answer: str,
+    answer: str | dict[str, Any],
     context: Context,
     *,
     thread_id: str,
@@ -278,7 +351,4 @@ async def resume_workflow_stream(
                 yield item
         elif mode == "values":
             final_state = payload
-    if final_state is not None and "outcome" in final_state:
-        yield final_state["outcome"]
-        return
-    yield await _interrupt_from_state(config)
+    yield await _stream_result(config, final_state)

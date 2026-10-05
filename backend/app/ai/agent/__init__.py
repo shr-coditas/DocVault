@@ -2,6 +2,8 @@
 
 from app.ai.agent.agent_manager import Context
 from app.ai.agent.workflow_manager import (
+    create_calendar_agent_model,
+    create_calendar_intent_model,
     create_decision_model,
     resume_workflow,
     resume_workflow_stream,
@@ -11,6 +13,8 @@ from app.ai.agent.workflow_manager import (
 
 __all__ = [
     "Context",
+    "create_calendar_agent_model",
+    "create_calendar_intent_model",
     "create_decision_model",
     "resume_workflow",
     "resume_workflow_stream",

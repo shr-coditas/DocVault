@@ -153,3 +153,14 @@ SCOPE_UNAVAILABLE_MESSAGE = (
     "That question cannot be answered because the required conversation documents "
     "are no longer available to you."
 )
+
+# Sub-slice 8A: detect_calendar_intent said yes, but calendar_agent could not
+# actually run the tool loop.
+CALENDAR_NOT_CONNECTED_MESSAGE = (
+    "I can add this to your Google Calendar or Tasks once you connect your Google "
+    "account. Connect it, then ask again."
+)
+
+CALENDAR_UNAVAILABLE_MESSAGE = (
+    "I could not reach your Google account just now, so nothing was added. Please try again."
+)

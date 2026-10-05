@@ -8,10 +8,12 @@ from app.ai.agent.agent_manager import (
     Context,
     State,
     classify,
+    detect_calendar_intent,
     guard,
     out_of_scope,
     rephrase,
     respond,
+    run_calendar_agent,
     scope_gate,
     supervisor,
 )
@@ -28,6 +30,8 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> Any:
 
     builder.add_node("guard", guard)
     builder.add_node("classify", classify)
+    builder.add_node("detect_calendar_intent", detect_calendar_intent)
+    builder.add_node("calendar_agent", run_calendar_agent)
     builder.add_node("rephrase", rephrase)
     builder.add_node("supervisor", supervisor)
     builder.add_node("scope_gate", scope_gate)
@@ -45,8 +49,18 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> Any:
     builder.add_conditional_edges(
         "classify",
         route,
-        ["rephrase", "respond"],
+        ["detect_calendar_intent", "respond"],
     )
+
+    # Off by default: `calendar_write_enabled` (see app/config.py) keeps this
+    # target unreachable until Sub-slice 8A Item 4 lands the human
+    # confirmation gate in front of any write.
+    builder.add_conditional_edges(
+        "detect_calendar_intent",
+        route,
+        ["calendar_agent", "rephrase"],
+    )
+    builder.add_edge("calendar_agent", "respond")
 
     # Rephrasing may discover an ambiguous reference.
     builder.add_conditional_edges(

@@ -8,10 +8,15 @@ from typing import Annotated, Any
 import jwt
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import Runnable
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.agent import create_decision_model
+from app.ai.agent import (
+    create_calendar_agent_model,
+    create_calendar_intent_model,
+    create_decision_model,
+)
 from app.config import get_settings
 from app.db.session import get_db
 from app.exceptions import UnauthorizedError
@@ -23,6 +28,7 @@ from app.services.contextual_query_service import (
     get_default_contextual_resolver,
 )
 from app.services.embedding_service import FastEmbedEmbedder, get_default_embedder
+from app.services.google_oauth_service import GoogleOAuthService, build_google_oauth_service
 from app.services.llm_service import ChatModel, get_default_chat_model
 from app.services.permission_service import PermissionService
 from app.services.query_service import QueryService
@@ -94,6 +100,48 @@ def get_supervisor() -> Runnable[Any, Any]:
 SupervisorDep = Annotated[Runnable[Any, Any], Depends(get_supervisor)]
 
 
+@lru_cache(maxsize=1)
+def get_calendar_intent_model() -> Runnable[Any, Any]:
+    """The cheap yes/no router deciding whether a turn is a calendar request.
+
+    Cached for the same reason ``get_supervisor`` is: it holds a provider client
+    and nothing request-specific. Its own seam so a test can script calendar
+    routing without touching scope routing.
+    """
+    return create_calendar_intent_model(get_settings())
+
+
+CalendarIntentDep = Annotated[Runnable[Any, Any], Depends(get_calendar_intent_model)]
+
+
+@lru_cache(maxsize=1)
+def get_calendar_agent_model() -> BaseChatModel:
+    """The tool-calling model for the calendar subgraph (Sub-slice 8A Item 3).
+
+    Cached for the same reason ``get_supervisor`` is. Not structured-output
+    wrapped, unlike the other two model dependencies here - the subgraph calls
+    ``.bind_tools(...)`` itself once the per-turn tool list is known.
+    """
+    return create_calendar_agent_model(get_settings())
+
+
+CalendarAgentModelDep = Annotated[BaseChatModel, Depends(get_calendar_agent_model)]
+
+
+def get_google_oauth_service(db: DbSession) -> GoogleOAuthService:
+    """Same construction ``integration_router``'s own dependency uses.
+
+    Not imported from there directly: that module imports ``DbSession`` from
+    this one, so the reverse import would be circular. See
+    ``google_oauth_service.build_google_oauth_service``, the shared factory
+    both call.
+    """
+    return build_google_oauth_service(db, get_settings())
+
+
+GoogleOAuthDep = Annotated[GoogleOAuthService, Depends(get_google_oauth_service)]
+
+
 def get_query_service(
     db: DbSession,
     embedder: EmbedderDep,
@@ -101,6 +149,9 @@ def get_query_service(
     model: ChatModelDep,
     resolver: ContextualResolverDep,
     supervisor: SupervisorDep,
+    calendar_intent: CalendarIntentDep,
+    google_oauth: GoogleOAuthDep,
+    calendar_agent_model: CalendarAgentModelDep,
 ) -> QueryService:
     """Build the one facade shared by legacy and supervisor query execution."""
     return QueryService(
@@ -108,6 +159,9 @@ def get_query_service(
         answers=CitedAnswerGenerator(model),
         resolver=resolver,
         supervisor=supervisor,
+        calendar_intent=calendar_intent,
+        google_oauth=google_oauth,
+        calendar_agent_model=calendar_agent_model,
     )
 
 

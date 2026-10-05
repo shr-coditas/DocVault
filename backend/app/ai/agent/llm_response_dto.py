@@ -23,3 +23,27 @@ class ScopeDecision(BaseModel):
         max_length=80,
         pattern=r"^[a-z0-9]+(?:_[a-z0-9]+)*$",
     )
+
+
+class CalendarIntent(BaseModel):
+    """Whether this turn is asking to put something in the user's Google account.
+
+    A model call rather than a regex, deliberately (Sub-slice 8A): the request
+    that matters most - *"add that to my calendar"* - carries no date, no event
+    name, and no fixed phrasing, and only means anything against the answer that
+    came just before it. Patterns that catch it also catch "what does the
+    document say about the calendar year", which would route a document question
+    into a tool loop.
+
+    Same ``reason`` contract as :class:`ScopeDecision`: a short snake_case label
+    for logs, not prose to show the user.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_calendar_request: bool
+    reason: str = Field(
+        min_length=1,
+        max_length=80,
+        pattern=r"^[a-z0-9]+(?:_[a-z0-9]+)*$",
+    )
