@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -83,9 +83,13 @@ class Settings(BaseSettings):
     agent_model: str | None = None
     agent_max_output_tokens: int = Field(default=1000, ge=128, le=4096)
     agent_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
-    # Guard, classify, rephrase, scope, and respond are acyclic. This remains a
-    # defensive LangGraph backstop rather than a product budget.
-    agent_max_steps: int = Field(default=8, ge=6, le=16)
+    # Guard, classify, detect_calendar_intent, rephrase, scope, and respond are
+    # acyclic. This remains a defensive LangGraph backstop rather than a product
+    # budget. Raised from 8 to 10 in Sub-slice 8A Item 2: the longest path
+    # (guard, classify, detect_calendar_intent, rephrase, supervisor,
+    # scope_gate, out_of_scope, respond) is now 8 super-steps, and a limit equal
+    # to the longest legal path leaves no margin at all.
+    agent_max_steps: int = Field(default=10, ge=8, le=16)
     agent_output_prompt_overlap_chars: int = Field(default=80, ge=40, le=500)
     agent_output_source_overlap_chars: int = Field(default=300, ge=100, le=2000)
 
@@ -101,6 +105,51 @@ class Settings(BaseSettings):
         le=20,
     )
     document_summary_max_chars: int = Field(default=4000, ge=500, le=10000)
+
+    # Decides whether a turn is asking to write to the user's Google account
+    # (Sub-slice 8A Item 2). Separable from the supervisor for the same reason
+    # the supervisor is separable from the answerer: this one wants the
+    # cheapest model that can answer a yes/no reliably, and it runs on every
+    # document question. Both fall back to the agent model, then the answering
+    # model, so an unconfigured deployment still works.
+    calendar_intent_model_provider: str | None = None
+    calendar_intent_model: str | None = None
+
+    # -- Google integrations (Sub-slice 8A) -------------------------------
+    # Per-user OAuth for Calendar/Tasks. All four are None in a deployment that
+    # has not set the feature up; the routes answer 503 rather than 500 in that
+    # case, so an unconfigured DocVault still boots and serves everything else.
+    google_client_id: str | None = None
+    google_client_secret: SecretStr | None = None
+    # Must byte-for-byte match one of the redirect URIs registered on the OAuth
+    # client in Google Cloud Console - Google compares the string, not the host.
+    # A setting rather than a constant because the compose port (8080) and the
+    # bare-uvicorn dev loop (8000) are different URIs.
+    google_redirect_uri: str | None = None
+    # Where the unauthenticated callback sends the browser once it is done. The
+    # flag it appends says connected-or-why-not; tokens never travel here.
+    google_oauth_success_redirect: str = "http://localhost:8501"
+    # Fernet key (44-char urlsafe base64) encrypting refresh tokens and PKCE
+    # verifiers at rest. Deliberately separate from jwt_secret: rotating a
+    # signing secret should not silently destroy stored credentials, and the two
+    # have different blast radii. Never derive one from the other.
+    google_token_encryption_key: SecretStr | None = None
+    # How long a consent round trip may take. Short because the state is minted
+    # the instant before the browser leaves for Google.
+    google_oauth_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+
+    # IANA zone the calendar-agent's create-event tool assumes when the user's
+    # own phrasing does not name one. A single deployment-wide setting rather
+    # than a per-user preference for now - see AGENTS.md Sub-slice 8A, "Open
+    # questions".
+    calendar_default_timezone: str = "UTC"
+    # Off by default on purpose: Sub-slice 8A Item 3 builds the tool-calling
+    # subgraph itself (bind_tools model, ToolNode, tools_condition), but the
+    # human confirmation gate in front of any write is Item 4's job, not yet
+    # implemented. Leaving this off means a connected Google account is never
+    # write-accessed without that gate, even though the graph's routing already
+    # exists - flip it on once Item 4 lands.
+    calendar_write_enabled: bool = True
 
 
 @lru_cache
