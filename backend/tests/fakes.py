@@ -7,17 +7,24 @@ model, and a real embedding provider would make those assertions approximate.
 
 import json
 import math
+import uuid
 import zlib
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, ClassVar
 
-from app.ai.agent.llm_response_dto import ScopeDecision, ScopeVerdict
+from googleapiclient.discovery import Resource as GoogleApiResource
+from langchain_core.messages import AIMessage
+from langchain_core.tools import BaseTool
+from pydantic import SecretStr
+
+from app.ai.agent.llm_response_dto import CalendarIntent, ScopeDecision, ScopeVerdict
 from app.services.ai_types import (
     ContextReason,
     ContextResolution,
     ConversationTurn,
 )
 from app.services.contextual_query_service import ResolverUnavailableError
+from app.services.google_oauth_service import ConnectionStatus
 from app.services.llm_service import Completion, CompletionChunk, LLMUnavailableError
 
 DIMENSIONS = 384
@@ -278,3 +285,218 @@ class OfflineSupervisor(RecordingSupervisor):
 
     def decide(self, brief: dict[str, Any]) -> ScopeDecision:
         return ScopeDecision(verdict=self.verdict, reason=self._REASONS[self.verdict])
+
+
+class RecordingCalendarRouter:
+    """Base for calendar-intent doubles; records the access-safe payload.
+
+    Separate from ``RecordingSupervisor`` rather than generic over the schema:
+    the two see different payload shapes (documents vs previous turns), and the
+    assertions that matter are about exactly what reached each one.
+    """
+
+    def __init__(self) -> None:
+        self.payloads: list[str] = []
+
+    @property
+    def questions(self) -> list[str]:
+        return [json.loads(payload)["question"] for payload in self.payloads]
+
+    @property
+    def previous_turns(self) -> list[list[dict[str, str]]]:
+        return [json.loads(payload)["previous_turns"] for payload in self.payloads]
+
+    async def ainvoke(self, messages: Sequence[Any], **kwargs: Any) -> CalendarIntent:
+        payload = str(messages[-1].content)
+        self.payloads.append(payload)
+        return self.decide(json.loads(payload))
+
+    def decide(self, payload: dict[str, Any]) -> CalendarIntent:
+        raise NotImplementedError
+
+
+class OfflineCalendarRouter(RecordingCalendarRouter):
+    """Always answers the same way. The default is "not a calendar request",
+    which is what every pre-8A test expects the graph to keep doing."""
+
+    def __init__(self, *, is_calendar_request: bool = False) -> None:
+        super().__init__()
+        self.is_calendar_request = is_calendar_request
+
+    def decide(self, payload: dict[str, Any]) -> CalendarIntent:
+        return CalendarIntent(
+            is_calendar_request=self.is_calendar_request,
+            reason="calendar_write_requested" if self.is_calendar_request else "document_question",
+        )
+
+
+class UnavailableCalendarRouter(RecordingCalendarRouter):
+    def decide(self, payload: dict[str, Any]) -> CalendarIntent:
+        raise RuntimeError("the calendar intent provider is unavailable")
+
+
+class MalformedCalendarRouter(RecordingCalendarRouter):
+    """Returns the wrong type, the way a provider with broken structured
+    output does - the node must treat it as an outage, not crash the turn."""
+
+    async def ainvoke(self, messages: Sequence[Any], **kwargs: Any) -> Any:
+        self.payloads.append(str(messages[-1].content))
+        return {"is_calendar_request": True}
+
+
+# -- Sub-slice 8A Item 3: calendar/tasks tool-calling subgraph --------------
+
+
+class ScriptedToolCallingModel:
+    """A ``BaseChatModel`` double for the calendar agent's tool-calling loop.
+
+    ``bind_tools`` records the tool list and returns ``self`` - the same
+    Runnable, matching what a real bound model does - so a test can assert
+    which tools the node actually offered the model without needing a real
+    provider's tool-calling protocol.
+    """
+
+    def __init__(self, *responses: AIMessage) -> None:
+        self.responses = list(responses)
+        self.bound_tools: list[BaseTool] | None = None
+        self.invocations: list[list[Any]] = []
+
+    def bind_tools(self, tools: Sequence[BaseTool]) -> "ScriptedToolCallingModel":
+        self.bound_tools = list(tools)
+        return self
+
+    async def ainvoke(self, messages: Sequence[Any], **kwargs: Any) -> AIMessage:
+        self.invocations.append(list(messages))
+        if not self.responses:
+            raise AssertionError("the calendar agent model was asked one more time than scripted")
+        return self.responses.pop(0)
+
+
+class _FakeExecutable:
+    """Mimics a googleapiclient request object: only ``.execute()`` matters."""
+
+    def __init__(self, result: Any) -> None:
+        self._result = result
+
+    def execute(self) -> Any:
+        return self._result
+
+
+class FakeCalendarResource(GoogleApiResource):
+    """Fakes the Calendar v3 ``Resource`` surface the bound tools call.
+
+    Records what was created rather than validating it - the toolkit's own
+    argument handling is real code under test here, this only stands in for
+    the network call at the bottom. Subclasses the real ``Resource`` (without
+    calling its ``__init__``, which wants a live ``http``/discovery document)
+    purely so it passes the toolkit tools' own pydantic ``isinstance`` check -
+    ``CalendarBaseTool`` declares ``api_resource: Resource`` with
+    ``arbitrary_types_allowed``, which validates by type, not by duck typing.
+    """
+
+    def __init__(
+        self,
+        *,
+        existing_events: list[dict[str, Any]] | None = None,
+        calendars: list[dict[str, Any]] | None = None,
+        fail_insert: Exception | None = None,
+        timezone: str = "UTC",
+        fail_list: Exception | None = None,
+    ) -> None:
+        self.created_events: list[dict[str, Any]] = []
+        self.timezone = timezone
+        self._fail_list = fail_list
+        self._existing_events = existing_events or []
+        self._calendars = calendars or [{"id": "primary", "summary": "Primary", "timeZone": "UTC"}]
+        self._fail_insert = fail_insert
+
+    def events(self) -> "_FakeEventsResource":
+        return _FakeEventsResource(self)
+
+    def calendarList(self) -> "_FakeCalendarListResource":  # noqa: N802 - matches googleapiclient's own naming
+        return _FakeCalendarListResource(self)
+
+
+class _FakeEventsResource:
+    def __init__(self, parent: FakeCalendarResource) -> None:
+        self._parent = parent
+
+    # calendarId matches googleapiclient's own keyword name.
+    def insert(self, calendarId: str, body: dict[str, Any], **kwargs: Any) -> _FakeExecutable:  # noqa: N803
+        if self._parent._fail_insert is not None:
+            raise self._parent._fail_insert
+        event = {
+            **body,
+            "id": f"evt{len(self._parent.created_events) + 1}",
+            "htmlLink": "https://calendar.google.com/event?eid=fake",
+        }
+        self._parent.created_events.append(event)
+        return _FakeExecutable(event)
+
+    def list(self, **kwargs: Any) -> _FakeExecutable:
+        if self._parent._fail_list is not None:
+            raise self._parent._fail_list
+        # events.list's top-level `timeZone` is the calendar's own zone.
+        return _FakeExecutable(
+            {"items": self._parent._existing_events, "timeZone": self._parent.timezone}
+        )
+
+
+class _FakeCalendarListResource:
+    def __init__(self, parent: FakeCalendarResource) -> None:
+        self._parent = parent
+
+    def list(self) -> _FakeExecutable:
+        return _FakeExecutable({"items": self._parent._calendars})
+
+
+class FakeTasksResource:
+    """Fakes the Tasks v1 ``Resource`` surface the hand-written tool calls."""
+
+    def __init__(self, *, fail_insert: Exception | None = None) -> None:
+        self.created_tasks: list[dict[str, Any]] = []
+        self._fail_insert = fail_insert
+
+    def tasks(self) -> "FakeTasksResource":
+        return self
+
+    def insert(self, tasklist: str, body: dict[str, Any]) -> _FakeExecutable:
+        if self._fail_insert is not None:
+            raise self._fail_insert
+        task = {**body, "id": f"task{len(self.created_tasks) + 1}"}
+        self.created_tasks.append(task)
+        return _FakeExecutable(task)
+
+
+class FakeGoogleOAuth:
+    """A ``GoogleOAuthService`` double: connection status plus token minting."""
+
+    def __init__(
+        self,
+        *,
+        connected: bool = True,
+        needs_reconnect: bool = False,
+        token: str = "fake-access-token",
+        token_error: Exception | None = None,
+    ) -> None:
+        self.connected = connected
+        self.needs_reconnect = needs_reconnect
+        self.token = token
+        self.token_error = token_error
+        self.status_calls: list[uuid.UUID] = []
+        self.token_calls: list[uuid.UUID] = []
+
+    async def status(self, user_id: uuid.UUID) -> ConnectionStatus:
+        self.status_calls.append(user_id)
+        if not self.connected:
+            return ConnectionStatus(connected=False)
+        return ConnectionStatus(
+            connected=True,
+            status="needs_reconnect" if self.needs_reconnect else "active",
+        )
+
+    async def access_token(self, user_id: uuid.UUID) -> SecretStr:
+        self.token_calls.append(user_id)
+        if self.token_error is not None:
+            raise self.token_error
+        return SecretStr(self.token)
