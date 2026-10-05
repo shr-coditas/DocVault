@@ -3,7 +3,7 @@
 import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 ChunkType = Literal["paragraph", "list", "table", "code"]
 
@@ -289,11 +289,16 @@ class QueryInterrupt:
     Returned instead of a ``QueryOutcome`` from the graph path only - the
     legacy pipeline has no interrupt to pause on. See docs/decisions.md,
     2026-09-22, and ``agent_manager.scope_gate``.
+
+    ``payload`` is optional and gate-specific - ``scope_gate`` sets none;
+    ``calendar_gate`` (Sub-slice 8A Item 4) carries the proposed Event/Task
+    details the human is being asked to confirm or edit.
     """
 
     type: str
     question: str
     reason: str
+    payload: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

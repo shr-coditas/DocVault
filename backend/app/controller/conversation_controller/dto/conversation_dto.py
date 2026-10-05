@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -57,18 +57,50 @@ class ConversationMessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
 
 
-class ConversationMessageResume(BaseModel):
-    """Answer to a pending HITL scope-confirmation gate. See Slice 6H."""
+class CalendarResumeAnswer(BaseModel):
+    """Answer to a pending ``calendar_confirmation`` gate. Sub-slice 8A Item 4.
+
+    ``title``/``start``/``end``/``notes`` are edits - any left ``None`` keep
+    the proposed value the interrupt carried. ``decision`` picks the kind;
+    ``decline`` writes nothing, matching a garbled or missing answer.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    answer: str = Field(min_length=1, max_length=20)
+    decision: Literal["event", "task", "decline"]
+    title: str | None = Field(default=None, max_length=200)
+    start: str | None = Field(default=None, max_length=40)
+    end: str | None = Field(default=None, max_length=40)
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class ConversationMessageResume(BaseModel):
+    """Answer to a pending HITL gate.
+
+    Exactly one of ``answer`` (``scope_gate``, Slice 6H - a plain
+    yes/no-shaped string) or ``calendar`` (``calendar_gate``, Sub-slice 8A
+    Item 4 - a structured Event/Task answer) must be supplied; which gate is
+    actually pending is server state the caller reads off the paused
+    message's ``interrupt.type``, not something this DTO decides.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str | None = Field(default=None, min_length=1, max_length=20)
+    calendar: CalendarResumeAnswer | None = None
+
+    @model_validator(mode="after")
+    def validate_one_shape(self) -> "ConversationMessageResume":
+        if (self.answer is None) == (self.calendar is None):
+            raise ValueError("exactly one of answer or calendar must be supplied")
+        return self
 
 
 class ConversationMessageInterruptOut(BaseModel):
     type: str
     question: str
     reason: str
+    payload: dict[str, Any] | None = None
 
 
 class ConversationMessageSourceOut(BaseModel):

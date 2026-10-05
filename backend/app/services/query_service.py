@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import structlog
+from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import Runnable
 
 from app.ai import prompts
@@ -27,6 +28,7 @@ from app.services.contextual_query_service import (
     ContextualQueryResolver,
     ResolverUnavailableError,
 )
+from app.services.google_oauth_service import GoogleOAuthService
 from app.services.guardrail_service import GuardrailService
 from app.services.intent_service import RuleBasedIntentClassifier
 from app.services.search_service import SearchService
@@ -68,6 +70,9 @@ class QueryService:
         resolver: ContextualQueryResolver | None = None,
         supervisor: Runnable[Any, Any] | None = None,
         settings: Settings | None = None,
+        calendar_intent: Runnable[Any, Any] | None = None,
+        google_oauth: GoogleOAuthService | None = None,
+        calendar_agent_model: BaseChatModel | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.search = search
@@ -76,6 +81,11 @@ class QueryService:
         self.answers = answers
         self.resolver = resolver
         self.supervisor = supervisor
+        # Keyword-only and last: every existing caller (tests, scripts) built
+        # this without one and must keep working unchanged.
+        self.calendar_intent = calendar_intent
+        self.google_oauth = google_oauth
+        self.calendar_agent_model = calendar_agent_model
 
     async def handle(
         self,
@@ -143,6 +153,9 @@ class QueryService:
                 semantic_min_score=semantic_min_score,
                 mode=mode,
                 resolver=self.resolver,
+                calendar_intent=self.calendar_intent,
+                google_oauth=self.google_oauth,
+                calendar_agent_model=self.calendar_agent_model,
             ),
         )
 
@@ -211,6 +224,9 @@ class QueryService:
                 semantic_min_score=semantic_min_score,
                 mode=mode,
                 resolver=self.resolver,
+                calendar_intent=self.calendar_intent,
+                google_oauth=self.google_oauth,
+                calendar_agent_model=self.calendar_agent_model,
             ),
         ):
             yield item
@@ -221,7 +237,15 @@ class QueryService:
         workspace_id: uuid.UUID,
         context: QueryExecutionContext,
     ) -> Any:
-        """Only the graph path can pause, so only the graph path can resume."""
+        """Only the graph path can pause, so only the graph path can resume.
+
+        Threads ``calendar_intent``/``google_oauth``/``calendar_agent_model``
+        too, not just ``supervisor``/``answers`` - a turn resumed from
+        ``calendar_gate`` (Sub-slice 8A Item 4) re-enters ``run_calendar_agent``
+        from the top (see that node's docstring), and it needs these to be
+        configured on resume exactly as they were on the original call, or a
+        resumed calendar turn would wrongly look unconfigured.
+        """
         if self.supervisor is None or self.answers is None:
             raise RuntimeError("resume requires the agent graph to be configured")
 
@@ -237,18 +261,26 @@ class QueryService:
             document_ids=context.document_ids,
             unavailable_documents=context.unavailable_documents,
             resolver=self.resolver,
+            calendar_intent=self.calendar_intent,
+            google_oauth=self.google_oauth,
+            calendar_agent_model=self.calendar_agent_model,
         )
 
     async def resume(
         self,
         actor: User,
         workspace_id: uuid.UUID,
-        answer: str,
+        answer: str | dict[str, Any],
         *,
         conversation_id: uuid.UUID,
         context: QueryExecutionContext,
     ) -> QueryOutcome | QueryInterrupt:
-        """Resume a turn paused at the HITL scope-confirmation gate."""
+        """Resume a turn paused at a human-in-the-loop gate.
+
+        ``answer`` is a plain string for ``scope_gate`` or a structured dict
+        for ``calendar_gate`` (Sub-slice 8A Item 4) - see
+        ``workflow_manager.resume_workflow``.
+        """
         from app.ai.agent import resume_workflow
 
         return await resume_workflow(
@@ -261,7 +293,7 @@ class QueryService:
         self,
         actor: User,
         workspace_id: uuid.UUID,
-        answer: str,
+        answer: str | dict[str, Any],
         *,
         conversation_id: uuid.UUID,
         context: QueryExecutionContext,

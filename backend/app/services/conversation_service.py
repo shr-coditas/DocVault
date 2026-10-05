@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -134,8 +135,22 @@ def _source_key(hit: SearchHit) -> uuid.UUID:
     return hit.chunk_id
 
 
-def _interrupt_payload(interrupt: QueryInterrupt) -> dict[str, str]:
-    return {"type": interrupt.type, "question": interrupt.question, "reason": interrupt.reason}
+def _interrupt_payload(interrupt: QueryInterrupt) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": interrupt.type,
+        "question": interrupt.question,
+        "reason": interrupt.reason,
+    }
+    if interrupt.payload is not None:
+        payload["payload"] = interrupt.payload
+    return payload
+
+
+def _resume_answer(data: ConversationMessageResume) -> str | dict[str, Any]:
+    if data.calendar is not None:
+        return data.calendar.model_dump()
+    assert data.answer is not None  # the DTO's validator guarantees one of the two
+    return data.answer
 
 
 def _encode_cursor(updated_at: datetime, conversation_id: uuid.UUID) -> str:
@@ -634,7 +649,7 @@ class ConversationService:
             outcome = await self.query.resume(
                 actor,
                 workspace_id,
-                data.answer,
+                _resume_answer(data),
                 conversation_id=conversation_id,
                 context=execution,
             )
@@ -698,7 +713,7 @@ class ConversationService:
             async for item in self.query.resume_stream(
                 actor,
                 workspace_id,
-                data.answer,
+                _resume_answer(data),
                 conversation_id=conversation_id,
                 context=execution,
             ):
