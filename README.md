@@ -4,4 +4,4 @@ Runtime logs written only by the ForgeFlow factory (git identity **Factory Bot**
 
 | Job | Status |
 |---|---|
-| [job-debcc489-f08](job-debcc489-f08/STATUS.md) | Status: running · Phase: dependencies · Revision: 1 · Updated: 2026-12-12T09:32:52.222Z |
+| [job-debcc489-f08](job-debcc489-f08/STATUS.md) | Status: paused · Phase: awaiting-input · Revision: 1 · Updated: 2026-12-12T09:34:35.769Z |

@@ -1,0 +1,134 @@
+{
+  "title": "Migrate Streamlit UI to React with Sunset UI",
+  "summary": "The project currently uses a Streamlit-based UI, but Coditas standards require migration to a React-based UI using the Sunset UI design system. The work must be performed on a new feature branch named 'ui_changes_via_factory'. Since the repository is Python-first and does not include a frontend build system, this migration will require introducing a new React project structure with appropriate tooling (e.g., Vite or Next.js), integrating Sunset UI components, and ensuring the new UI communicates with the existing FastAPI backend. The existing Streamlit UI must be replaced, and the new UI must be tested and verified to function correctly.",
+  "criteria": [
+    {
+      "id": "create-feature-branch",
+      "description": "Create and verify the feature branch 'ui_changes_via_factory' exists before any UI changes are committed.",
+      "checks": [
+        {
+          "kind": "script",
+          "script": "build"
+        }
+      ]
+    },
+    {
+      "id": "react-project-setup",
+      "description": "Set up a new React project with a build system (e.g., Vite) in a new frontend directory, using npm or yarn, and ensure it builds successfully.",
+      "checks": [
+        {
+          "kind": "script",
+          "script": "build"
+        }
+      ]
+    },
+    {
+      "id": "sunset-ui-integration",
+      "description": "Integrate the Sunset UI component library into the React project and verify that components render correctly.",
+      "checks": [
+        {
+          "kind": "script",
+          "script": "build"
+        }
+      ]
+    },
+    {
+      "id": "api-client-integration",
+      "description": "Implement an API client in the React app to communicate with the existing FastAPI backend endpoints.",
+      "checks": [
+        {
+          "kind": "script",
+          "script": "build"
+        }
+      ]
+    },
+    {
+      "id": "replace-streamlit-ui",
+      "description": "Replace the existing Streamlit UI with the new React UI, ensuring the new UI is served on the same port (8501) or an alternative port with updated docker-compose.yml.",
+      "checks": [
+        {
+          "kind": "script",
+          "script": "build"
+        }
+      ]
+    },
+    {
+      "id": "backend-api-unchanged",
+      "description": "Ensure the backend API remains unchanged and all existing endpoints continue to function as before.",
+      "checks": [
+        {
+          "kind": "script",
+          "script": "test"
+        }
+      ]
+    },
+    {
+      "id": "streamlit-ui-removed",
+      "description": "Remove or deprecate the streamlit_ui directory and associated Dockerfile after confirming the React UI is fully functional.",
+      "checks": [
+        {
+          "kind": "file_not_contains",
+          "path": "streamlit_ui/app.py",
+          "text": "import streamlit"
+        }
+      ]
+    },
+    {
+      "id": "frontend-linting",
+      "description": "Configure and run linting for the React project (e.g., ESLint) to ensure code quality and adherence to Coditas standards.",
+      "checks": [
+        {
+          "kind": "script",
+          "script": "lint"
+        }
+      ]
+    },
+    {
+      "id": "docker-compose-update",
+      "description": "Update docker-compose.yml to build and serve the new React UI instead of the Streamlit UI.",
+      "checks": [
+        {
+          "kind": "file_contains",
+          "path": "docker-compose.yml",
+          "text": "frontend"
+        }
+      ]
+    },
+    {
+      "id": "readme-updated",
+      "description": "Update README.md to reflect the new React-based UI, Sunset UI usage, and instructions for running the new UI.",
+      "checks": [
+        {
+          "kind": "file_contains",
+          "path": "README.md",
+          "text": "React"
+        }
+      ]
+    }
+  ],
+  "constraints": [
+    "The backend API must remain unchanged and fully functional.",
+    "The new React UI must use the Sunset UI design system as per Coditas standards.",
+    "All existing tests for the backend must continue to pass.",
+    "The feature branch 'ui_changes_via_factory' must be created before any changes are committed.",
+    "The new UI must be able to communicate with the existing FastAPI backend.",
+    "No secrets or sensitive data should be exposed in the new UI code.",
+    "The migration must be tested end-to-end in a local or CI environment."
+  ],
+  "questions": [
+    "Should the new React UI be built using Vite, Next.js, or another framework? (Vite is recommended for simplicity and speed.)",
+    "Is there a specific version or configuration of Sunset UI that must be used?",
+    "Should the new UI be served via the same Docker container as the backend (e.g., via a reverse proxy) or in a separate container?",
+    "Are there specific authentication or session management requirements for the new UI beyond what the backend already provides?",
+    "Is there a specific port or URL where the new UI should be accessible (e.g., 8501 for Streamlit replacement)?"
+  ],
+  "decisions": [
+    "Decided to use Vite for the React project because it is lightweight, fast, and well-suited for simple SPAs without requiring a full framework like Next.js.",
+    "Decided to keep the backend API unchanged and only replace the UI layer to minimize risk and maintain compatibility.",
+    "Decided to serve the new React UI in a separate Docker container (like the Streamlit UI) to maintain separation of concerns and simplify deployment.",
+    "Decided to use the existing authentication tokens (JWT) provided by the backend for the new UI, ensuring seamless integration without re-architecting auth.",
+    "Decided to update docker-compose.yml to replace the streamlit service with a frontend service, using the same port (8501) for continuity.",
+    "Decided to remove the streamlit_ui directory only after confirming the new UI is fully functional and tested to avoid breaking the demo.",
+    "Decided to use ESLint with a standard React configuration for linting, ensuring code quality and consistency with Coditas standards."
+  ]
+}
