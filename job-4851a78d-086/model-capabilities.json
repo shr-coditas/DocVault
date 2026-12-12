@@ -1,0 +1,12 @@
+{
+  "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+  "protocol": "openai-chat",
+  "model": "deepseek/deepseek-v4.1-flash",
+  "authentication": "verified",
+  "structuredOutput": "prompt",
+  "validatedJson": true,
+  "toolCalling": "not-tested",
+  "runnerProtocol": "validated JSON tool envelopes (native calls not required)",
+  "usageReporting": true,
+  "checkedAt": "2026-12-12T10:48:56.078Z"
+}
